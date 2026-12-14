@@ -78,18 +78,6 @@ static const qint64 kFreeSpaceThesholdGB = 25LL * 1024 * 1024 * 1024;
 
 static const std::size_t kSubtitleSplitMinSize = 15;
 
-QString Util::baseName(const QString &filePath, bool trimQuery)
-{
-    QString s = filePath;
-    // Only if absolute path and not a URI.
-    if (s.startsWith('/') || s.mid(1, 2) == ":/" || s.mid(1, 2) == ":\\")
-        s = QFileInfo(s).fileName();
-    if (trimQuery) {
-        return removeQueryString(s);
-    }
-    return s;
-}
-
 void Util::setColorsToHighlight(QWidget *widget, QPalette::ColorRole role)
 {
     if (role == QPalette::Base) {
