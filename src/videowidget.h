@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,12 +22,29 @@
 #include "settings.h"
 #include "sharedframe.h"
 
+enum class HdrTransfer { SDR = 0, HLG = 1, PQ = 2 };
+
+inline HdrTransfer hdrTransferFromTrc(const QString &trc)
+{
+    if (trc == QLatin1String("arib-std-b67"))
+        return HdrTransfer::HLG;
+    if (trc == QLatin1String("smpte2084"))
+        return HdrTransfer::PQ;
+    return HdrTransfer::SDR;
+}
+
+#include <memory>
+#include <QAbstractVideoBuffer>
 #include <QMutex>
+#include <QPointer>
 #include <QQuickWidget>
 #include <QRectF>
 #include <QSemaphore>
 #include <QThread>
 #include <QTimer>
+#include <QVideoFrame>
+#include <QVideoFrameFormat>
+#include <QVideoSink>
 
 class QmlFilter;
 class QmlMetadata;
@@ -50,6 +67,8 @@ class VideoWidget : public QQuickWidget, public Controller
     Q_PROPERTY(bool snapToGrid READ snapToGrid NOTIFY snapToGridChanged)
     Q_PROPERTY(float zoom READ zoom NOTIFY zoomChanged)
     Q_PROPERTY(QPoint offset READ offset NOTIFY offsetChanged)
+    Q_PROPERTY(bool oldVideoOutput READ oldVideoOutput CONSTANT)
+    Q_PROPERTY(bool vulkanPreview READ vulkanPreview CONSTANT)
 
 public:
     VideoWidget(QObject *parent = 0);
@@ -87,14 +106,20 @@ public:
     QObject *videoWidget() override { return this; }
     QRectF rect() const { return m_rect; }
     int grid() const { return m_grid; }
-    float zoom() const { return m_zoom * MLT.profile().width() / m_rect.width(); }
+    float zoom() const
+    {
+        return m_zoom * MLT.profile().height() * MLT.profile().dar() / m_rect.width();
+    }
     QPoint offset() const;
     QImage image() const;
     bool imageIsProxy() const;
-    void requestImage() const;
+    void requestImage();
     bool snapToGrid() const { return m_snapToGrid; }
     int maxTextureSize() const { return m_maxTextureSize; }
+    bool oldVideoOutput() const;
+    bool vulkanPreview() const;
     void toggleVuiDisplay();
+    Q_INVOKABLE void setVideoSink(QVideoSink *sink);
 
 public slots:
     void setGrid(int grid);
@@ -105,9 +130,10 @@ public slots:
     void setCurrentFilter(QmlFilter *filter, QmlMetadata *meta);
     void setSnapToGrid(bool snap);
     virtual void initialize();
-    virtual void beforeRendering(){};
+    virtual void beforeRendering() {}
     virtual void renderVideo();
     virtual void onFrameDisplayed(const SharedFrame &frame);
+    void showFrame(Mlt::Frame frame, QByteArray p016Buffer = {});
 
 signals:
     void frameDisplayed(const SharedFrame &frame);
@@ -124,6 +150,9 @@ signals:
     void imageReady();
     void snapToGridChanged();
     void toggleZoom(bool);
+    void stepZoom(float, float);
+    void videoFrameReady(const QVideoFrame &frame);
+    void hdrTransferChanged(HdrTransfer transfer);
 
 private:
     QRectF m_rect;
@@ -136,7 +165,9 @@ private:
     std::unique_ptr<Event> m_threadStopEvent;
     std::unique_ptr<Event> m_threadCreateEvent;
     std::unique_ptr<Event> m_threadJoinEvent;
-    FrameRenderer *m_frameRenderer;
+    QSemaphore m_frameSemaphore;
+    bool m_imageRequested;
+    const bool m_oldVideoOutput;
     float m_zoom;
     QPoint m_offset;
     QUrl m_savedQmlSource;
@@ -146,20 +177,31 @@ private:
     bool m_scrubAudio;
     QPoint m_mousePosition;
     std::unique_ptr<RenderThread> m_renderThread;
+    QPointer<QVideoSink> m_videoSink;
+    FrameRenderer *m_frameRenderer;
 
     static void on_frame_show(mlt_consumer, VideoWidget *widget, mlt_event_data);
+    void pushFrameToSink(const SharedFrame &frame, QByteArray p016Buffer = {});
+    struct P016Pool
+    {
+        QMutex mutex;
+        QList<QByteArray> buffers;
+    };
+    std::shared_ptr<P016Pool> m_p016Pool;
 
 private slots:
     void resizeVideo(int width, int height);
     void onRefreshTimeout();
 
 protected:
+    bool pauseOnClose() const override;
     void resizeEvent(QResizeEvent *event) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
+    void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     bool event(QEvent *event) override;
-    void createShader();
+    virtual void createShader() {}
 
     int m_maxTextureSize;
     SharedFrame m_sharedFrame;
@@ -201,6 +243,7 @@ signals:
 
 private:
     QSemaphore m_semaphore;
+    mutable QMutex m_mutex;
     SharedFrame m_displayFrame;
     bool m_imageRequested;
     QImage m_image;

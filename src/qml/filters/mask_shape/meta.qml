@@ -4,12 +4,13 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr('Mask: From File')
-    keywords: qsTr('matte stencil alpha luma wipe custom', 'search keywords for the Mask: From File video filter') + ' mask: from file #rgba'
+    keywords: qsTr('matte stencil alpha luma wipe custom', 'search keywords for the Mask: From File video filter') + ' mask: from file #rgba #10bit'
     mlt_service: 'mask_start'
     objectName: 'maskFromFile'
     isGpuCompatible: false
     qml: 'ui.qml'
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/mask-from-file/12860/1'
 
     keyframes {
         allowAnimateIn: true

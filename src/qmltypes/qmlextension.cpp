@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 Meltytech, LLC
+ * Copyright (c) 2025-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,9 +22,53 @@
 #include "settings.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QQmlComponent>
 
 const QString QmlExtension::WHISPER_ID = QStringLiteral("whispermodel");
+const QString QmlExtension::LLAMA_ID = QStringLiteral("llamamodel");
+
+/*!
+    \qmltype QmlExtensionFile
+    \inqmlmodule org.shotcut.qml
+    \brief Describes a single downloadable file within an extension package.
+    \sa QmlExtension
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::name
+    \brief The display name of the file.
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::description
+    \brief A brief description of the file's purpose.
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::file
+    \brief The local filename to store the downloaded file as.
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::url
+    \brief The remote URL from which the file can be downloaded.
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::sha256
+    \brief The expected SHA-256 hex digest of the downloaded file.
+*/
+
+/*!
+    \qmlproperty string QmlExtensionFile::size
+    \brief The size of the download in bytes, as a decimal string.
+*/
+
+/*!
+    \qmlproperty bool QmlExtensionFile::standard
+    \brief Whether this file is a standard (default) file vs. an optional add-on.
+*/
 
 QmlExtensionFile::QmlExtensionFile(QObject *parent)
     : QObject(parent)
@@ -33,10 +77,8 @@ QmlExtensionFile::QmlExtensionFile(QObject *parent)
 
 QmlExtension *QmlExtension::load(const QString &id)
 {
-    QString filePath = appDir(id).absoluteFilePath(extensionFileName(id));
-    if (!QFile::exists(filePath)) {
-        filePath = installDir(id).absoluteFilePath(extensionFileName(id));
-    }
+    // Only the copy shipped with Shotcut. A descriptor under app data is not loaded.
+    QString filePath = installDir(id).absoluteFilePath(extensionFileName(id));
     if (!QFile::exists(filePath)) {
         LOG_ERROR() << filePath << "does not exist";
         return nullptr;
@@ -72,6 +114,42 @@ QDir QmlExtension::appDir(const QString &id)
     return dir;
 }
 
+/*!
+    \qmltype QmlExtension
+    \inqmlmodule org.shotcut.qml
+    \brief Represents a loadable Shotcut extension (e.g. the Whisper speech-to-text package).
+
+    The descriptor is loaded from the installation directory. Files described by
+    \l{QmlExtensionFile} entries are downloaded into the application data directory.
+    Access the current extension object through the \c extension context property
+    in extension-related QML views.
+
+    \code
+    Text { text: extension.name + " v" + extension.version }
+    \endcode
+*/
+
+/*!
+    \qmlproperty string QmlExtension::id
+    \brief The unique identifier for the extension (e.g. \c "whisper").
+*/
+
+/*!
+    \qmlproperty string QmlExtension::name
+    \brief The human-readable display name of the extension.
+*/
+
+/*!
+    \qmlproperty string QmlExtension::version
+    \brief The installed version string of the extension.
+*/
+
+/*!
+    \qmlproperty list<QmlExtensionFile> QmlExtension::files
+    \brief The list of files that make up this extension.
+    \sa QmlExtensionFile
+*/
+
 QmlExtension::QmlExtension(QObject *parent)
     : QObject(parent)
 {}
@@ -100,8 +178,14 @@ QString QmlExtension::localPath(int index)
         LOG_ERROR() << "Invalid Index" << index;
         return QString();
     }
+    const QString name = m_files[index]->file();
+    if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")
+        || QFileInfo(name).fileName() != name) {
+        LOG_ERROR() << "Invalid file name" << name;
+        return QString();
+    }
     QDir localPath = appDir(m_id);
-    return localPath.absoluteFilePath(m_files[index]->file());
+    return localPath.absoluteFilePath(name);
 }
 
 bool QmlExtension::downloaded(int index)

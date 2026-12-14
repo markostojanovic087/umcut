@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025 Meltytech, LLC
+ * Copyright (c) 2020-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -265,11 +265,11 @@ Mlt::Playlist *SlideshowGeneratorWidget::getSlideshow()
             producer->parent().set(kShotcutTransitionProperty, "lumaMix");
 
             // Add mix transition
-            Mlt::Transition crossFade(MLT.profile(), "mix:-1");
+            Mlt::Transition crossFade(MLT.profile(), "mix:-2");
             slideshow->mix_add(i + 1, &crossFade);
 
             // Add luma transition
-            Mlt::Transition luma(MLT.profile(), Settings.playerGPU() ? "movit.luma_mix" : "luma");
+            Mlt::Transition luma(MLT.profile(), Mlt::Controller::lumaTransitionService());
             applyLumaTransitionProperties(&luma, config);
             slideshow->mix_add(i + 1, &luma);
 
@@ -393,15 +393,19 @@ void SlideshowGeneratorWidget::attachAffineFilter(SlideshowConfig &config,
         beginRect.h = beginRect.h + (beginScale * beginRect.h);
     }
 
-    Mlt::Filter filter(MLT.profile(), Settings.playerGPU() ? "movit.rect" : "affine");
-    if (Settings.playerGPU()) {
+    Mlt::Filter filter(MLT.profile(),
+                       Settings.isVulkan()  ? "placebo.rect"
+                       : Settings.isMovit() ? "movit.rect"
+                                            : "affine");
+    if (Settings.isVulkan() || Settings.isMovit()) {
         filter.anim_set("rect", beginRect, 0);
         filter.anim_set("rect", endRect, endPosition);
         filter.set("fill", 1);
         filter.set("distort", 0);
         filter.set("valign", "middle");
         filter.set("halign", "center");
-        filter.set(kShotcutFilterProperty, "movitSizePosition");
+        filter.set(kShotcutFilterProperty,
+                   Settings.isVulkan() ? "vulkanSizePosition" : "movitSizePosition");
     } else {
         filter.anim_set("transition.rect", beginRect, 0);
         filter.anim_set("transition.rect", endRect, endPosition);
@@ -492,7 +496,7 @@ void SlideshowGeneratorWidget::applyLumaTransitionProperties(Mlt::Transition *lu
         luma->set("softness", config.transitionSoftness / 100.0);
     }
     luma->set("progressive", 1);
-    if (!Settings.playerGPU()) {
+    if (!Settings.isMovit()) {
         luma->set("alpha_over", 1);
         luma->set("fix_background_alpha", 1);
     }
@@ -518,8 +522,8 @@ void SlideshowGeneratorWidget::on_parameterChanged()
     }
 
     m_preview->stop();
-    m_preview->showText(Settings.playerGPU() ? tr("Preview is not available with GPU Effects")
-                                             : tr("Generating Preview..."));
+    m_preview->showText(Settings.isMovit() ? tr("Preview is not available with GPU processing")
+                                           : tr("Generating Preview..."));
     m_mutex.lock();
     m_refreshPreview = true;
     m_config.imageDuration = m_imageDurationSpinner->value();

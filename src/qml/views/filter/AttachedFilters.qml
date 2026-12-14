@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,10 +24,12 @@ Rectangle {
     id: attachedFilters
     property bool selectedCanMoveUp: false
     property bool selectedCanMoveDown: false
+    property int _currentFilterIndex: -1
 
     signal filterClicked(int index)
 
     function setCurrentFilter(index) {
+        _currentFilterIndex = index;
         indexDelay.index = index;
         indexDelay.running = true;
     }
@@ -43,6 +45,7 @@ Rectangle {
         onTriggered: {
             // Delay the index setting to allow model updates to complete
             attachedFiltersView.currentIndex = index;
+            attachedFiltersView.possiblySelectFirstFilter();
         }
     }
 
@@ -56,7 +59,7 @@ Rectangle {
             property var modelData: model
             property var viewData: ListView
             property int _dragTarget: ListView.view ? ListView.view.dragTarget : -1
-            property int _currentIndex: ListView.currentIndex ? ListView.currentIndex : -1
+            property int _currentIndex: attachedFilters._currentFilterIndex
 
             height: filterDelegateText.implicitHeight
             width: parent ? parent.width : undefined
@@ -154,10 +157,8 @@ Rectangle {
             property int dragTarget: -1
 
             function possiblySelectFirstFilter() {
-                if (count > 0 && currentIndex === -1) {
-                    currentIndex = 0;
-                    filterClicked(currentIndex);
-                }
+                if (count > 0 && attachedFilters._currentFilterIndex === -1)
+                    filterClicked(0);
             }
 
             function updateMobility() {
@@ -190,7 +191,7 @@ Rectangle {
             model: attachedfiltersmodel
             delegate: filterDelegate
             boundsBehavior: Flickable.StopAtBounds
-            snapMode: ListView.SnapToItem
+            snapMode: atYBeginning || moving ? ListView.NoSnap : ListView.SnapToItem
             currentIndex: -1
             focus: true
             section.property: "typeDisplay"
@@ -202,11 +203,12 @@ Rectangle {
                 updateMobility();
             }
             onCurrentIndexChanged: {
-                possiblySelectFirstFilter();
                 positionViewAtIndex(currentIndex, ListView.Contain);
                 updateMobility();
             }
-            onCountChanged: possiblySelectFirstFilter()
+            onCountChanged: {
+                attachedFilters.setCurrentFilter(attachedFilters._currentFilterIndex);
+            }
 
             MouseArea {
                 property int oldIndex: -1
@@ -214,9 +216,12 @@ Rectangle {
                 property string grabSection: ""
 
                 function beginDrag() {
+                    const clickedIndex = attachedFiltersView.indexAt(mouseX, mouseY);
+                    if (clickedIndex < 0 || attachedfiltersmodel.isTrackVolumeFilter(clickedIndex))
+                        return;
                     preventStealing = true;
                     var grabbedItem = attachedFiltersView.itemAt(mouseX, mouseY);
-                    oldIndex = attachedFiltersView.indexAt(mouseX, mouseY);
+                    oldIndex = clickedIndex;
                     grabPos = Qt.point(mouseX - grabbedItem.x, mouseY - grabbedItem.y);
                     grabSection = grabbedItem.viewData.section;
                     dragItem.model = grabbedItem.modelData;
@@ -263,9 +268,14 @@ Rectangle {
                         beginDrag();
                 }
                 onReleased: mouse => {
-                    if (oldIndex !== -1 && attachedFiltersView.dragTarget !== -1 && oldIndex !== attachedFiltersView.dragTarget)
-                        attachedfiltersmodel.move(oldIndex, attachedFiltersView.dragTarget);
-                    endDrag();
+                    if (oldIndex !== -1 && attachedFiltersView.dragTarget !== -1 && oldIndex !== attachedFiltersView.dragTarget) {
+                        const newIndex = attachedFiltersView.dragTarget;
+                        attachedfiltersmodel.move(oldIndex, newIndex);
+                        endDrag();
+                        filterClicked(newIndex);
+                    } else {
+                        endDrag();
+                    }
                     mouse.accepted = true;
                 }
                 onPositionChanged: {
@@ -311,6 +321,7 @@ Rectangle {
             }
 
             highlight: Rectangle {
+                visible: attachedFilters._currentFilterIndex >= 0 && attachedFiltersView.currentIndex === attachedFilters._currentFilterIndex
                 color: activePalette.highlight
                 width: parent ? parent.width : undefined
             }

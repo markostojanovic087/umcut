@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2022 Meltytech, LLC
+ * Copyright (c) 2019-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -62,7 +62,7 @@ FileDateDialog::FileDateDialog(QString title, Mlt::Producer *producer, QWidget *
 
     m_dtEdit->setDisplayFormat("yyyy-MM-dd HH:mm:ss");
     m_dtEdit->setCalendarPopup(true);
-    m_dtEdit->setTimeSpec(Qt::LocalTime);
+    m_dtEdit->setTimeZone(QTimeZone::systemTimeZone());
     m_dtEdit->setDateTime(creation_time);
     VLayout->addWidget(m_dtEdit);
 
@@ -79,7 +79,7 @@ FileDateDialog::FileDateDialog(QString title, Mlt::Producer *producer, QWidget *
 void FileDateDialog::accept()
 {
     m_producer->set_creation_time(
-        (int64_t) m_dtEdit->dateTime().toTimeSpec(Qt::LocalTime).toMSecsSinceEpoch());
+        (int64_t) m_dtEdit->dateTime().toTimeZone(QTimeZone::systemTimeZone()).toMSecsSinceEpoch());
     QDialog::accept();
 }
 
@@ -116,7 +116,7 @@ void FileDateDialog::populateDateOptions(Mlt::Producer *producer)
     // Add metadata dates
     Mlt::Producer tmpProducer(MLT.profile(), "avformat", resource.toUtf8().constData());
     if (tmpProducer.is_valid()) {
-        // Standard FFMpeg creation_time
+        // Standard FFmpeg creation_time
         dateTime = QDateTime::fromString(tmpProducer.get("meta.attr.creation_time.markup"),
                                          Qt::ISODateWithMs);
         if (dateTime.isValid()) {

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,26 +32,76 @@ Rectangle {
     property alias trackCount: tracksRepeater.count
     property bool stopScrolling: false
     property color shotcutBlue: Qt.rgba(23 / 255, 92 / 255, 118 / 255, 1)
+    property color adjustmentClipColor: Qt.rgba(92 / 255, 72 / 255, 23 / 255, 1)
     property var dragDelta
+    property int inlineAudioControlsThreshold: 60
+    property int separateTrackHeaderRowsThreshold: 80
+    property int shortestTrackHeight: Logic.trackHeight()
+    property bool inlineAudioControlsEnabled: shortestTrackHeight >= inlineAudioControlsThreshold
+    property bool separateTrackHeaderRows: shortestTrackHeight >= separateTrackHeaderRowsThreshold
+    property real pendingZoomContentX: -1
+    property int zoomScrollRetries: 0
 
     signal clipClicked
     signal timelineRightClicked
     signal clipRightClicked
 
+    function snapToDevicePixel(value) {
+        var dpr = Screen.devicePixelRatio;
+        return Math.round(value * dpr) / dpr;
+    }
+
+    function applyPendingZoomScroll() {
+        if (pendingZoomContentX < 0)
+            return;
+        const maxX = Logic.scrollMax().x;
+        if (pendingZoomContentX > maxX + 1 && zoomScrollRetries < 10) {
+            zoomScrollRetries++;
+            applyZoomScrollTimer.restart();
+            return;
+        }
+        tracksFlickable.contentX = Logic.clamp(pendingZoomContentX, 0, maxX);
+        pendingZoomContentX = -1;
+        zoomScrollRetries = 0;
+    }
+
+    function scheduleZoomScroll(x) {
+        pendingZoomContentX = Math.max(x, 0);
+        zoomScrollRetries = 0;
+        applyPendingZoomScroll();
+    }
+
     function setZoom(value, targetX) {
-        if (!targetX)
-            targetX = tracksFlickable.contentX + tracksFlickable.width / 2;
+        if (!targetX) {
+            let playheadX = timeline.position * multitrack.scaleFactor;
+            if (playheadX >= tracksFlickable.contentX && playheadX <= tracksFlickable.contentX + tracksFlickable.width)
+                targetX = playheadX;
+            else
+                targetX = tracksFlickable.contentX + tracksFlickable.width / 2;
+        }
         let offset = targetX - tracksFlickable.contentX;
         let before = multitrack.scaleFactor;
         if (isNaN(value))
             value = 0;
-        multitrack.scaleFactor = Math.pow(Math.max(value, 0), 3) + 0.01;
-        if (settings.timelineScrolling !== Shotcut.Settings.CenterPlayhead && !settings.timelineScrollZoom)
-            tracksFlickable.contentX = (targetX * multitrack.scaleFactor / before) - offset;
+        let playheadVisualX = timeline.position * before - tracksFlickable.contentX;
+        let playheadWasVisible = playheadVisualX >= 0 && playheadVisualX <= tracksFlickable.width;
+        const newScale = Math.pow(Math.max(value, 0), 3) + 0.01;
+        let newContentX = -1;
+        if (settings.timelineScrolling !== Shotcut.Settings.CenterPlayhead) {
+            if (settings.timelineScrollZoom) {
+                if (playheadWasVisible)
+                    newContentX = Math.max(timeline.position * newScale - playheadVisualX, 0);
+                else
+                    scrollZoomTimer.restart();
+            } else {
+                newContentX = (targetX * newScale / before) - offset;
+            }
+        }
+        multitrack.scaleFactor = newScale;
+        if (newContentX >= 0)
+            scheduleZoomScroll(newContentX);
         for (let i = 0; i < tracksRepeater.count; i++)
             tracksRepeater.itemAt(i).redrawWaveforms(false);
-        if (settings.timelineScrollZoom && settings.timelineScrolling !== Shotcut.Settings.CenterPlayhead)
-            scrollZoomTimer.restart();
     }
 
     function adjustZoom(by, targetX) {
@@ -93,8 +143,17 @@ Rectangle {
 
         interval: 100
         onTriggered: {
-            Logic.scrollIfNeeded(false);
+            let playheadX = timeline.position * multitrack.scaleFactor;
+            if (playheadX < tracksFlickable.contentX || playheadX > tracksFlickable.contentX + tracksFlickable.width)
+                Logic.scrollIfNeeded(true);
         }
+    }
+
+    Timer {
+        id: applyZoomScrollTimer
+
+        interval: 10
+        onTriggered: applyPendingZoomScroll()
     }
 
     Timer {
@@ -169,7 +228,7 @@ Rectangle {
                 width: headerWidth
                 height: rulerFlickable.height
                 color: selected ? shotcutBlue : activePalette.window
-                border.color: selected ? 'red' : 'transparent'
+                border.color: selected ? application.playheadColor : 'transparent'
                 border.width: selected ? 1 : 0
                 visible: trackHeaderRepeater.count
                 z: 1
@@ -236,6 +295,11 @@ Rectangle {
                             property var trackIndex: index
 
                             trackName: model.name
+                            trackGain: typeof model.gain !== 'undefined' ? model.gain : 0
+                            trackAudioLevel: typeof model.audioLevel !== 'undefined' ? model.audioLevel : -100
+                            trackAudioLevelSupported: multitrack.trackLevelIndicatorSupported
+                            inlineAudioControlsEnabled: root.inlineAudioControlsEnabled
+                            stackedHeaderLayout: root.separateTrackHeaderRows
                             isMute: model.mute
                             isHidden: model.hidden
                             isComposite: model.composite
@@ -247,7 +311,7 @@ Rectangle {
                             isTopAudio: model.isTopAudio
                             isBottomAudio: model.isBottomAudio
                             width: headerWidth
-                            height: Logic.trackHeight(model.audio)
+                            height: Logic.trackHeight()
                             current: index === timeline.currentTrack
                             onIsLockedChanged: tracksRepeater.itemAt(index).isLocked = isLocked
                             onClicked: {
@@ -379,7 +443,7 @@ Rectangle {
 
                 Rectangle {
                     // thin dividing line between headers and tracks
-                    color: activePalette.windowText
+                    color: activePalette.base
                     width: 1
                     x: parent.x + parent.width
                     anchors.top: parent.top
@@ -562,13 +626,16 @@ Rectangle {
                                 delegate: Rectangle {
                                     width: tracksContainer.width
                                     color: (index === timeline.currentTrack) ? selectedTrackColor : (index % 2) ? activePalette.alternateBase : activePalette.base
-                                    height: Logic.trackHeight(audio)
+                                    height: Logic.trackHeight()
                                 }
                             }
                         }
 
                         Column {
                             id: tracksContainer
+
+                            Accessible.role: Accessible.Pane
+                            onWidthChanged: applyPendingZoomScroll()
 
                             Repeater {
                                 id: tracksRepeater
@@ -596,7 +663,7 @@ Rectangle {
                                     width: clipN ? clipN.width : 0
                                     height: track ? track.height : 0
                                     color: 'transparent'
-                                    border.color: (clipN && clipN.group < 0) ? 'red' : 'white'
+                                    border.color: (clipN && clipN.group < 0) ? application.playheadColor : 'white'
                                     visible: clipN && !clipN.Drag.active && clipN.trackIndex === clipN.originalTrackIndex
                                 }
                             }
@@ -674,18 +741,26 @@ Rectangle {
                 id: cursor
 
                 visible: timeline.position > -1
-                color: activePalette.text
-                width: 1
+                color: application.playheadColor
+                width: root.snapToDevicePixel(1)
                 height: root.height - horizontalScrollBar.height
-                x: timeline.position * multitrack.scaleFactor - tracksFlickable.contentX
+                x: root.snapToDevicePixel(timeline.position * multitrack.scaleFactor - tracksFlickable.contentX)
                 y: 0
+
+                Rectangle {
+                    width: root.snapToDevicePixel(0.5)
+                    height: parent.height
+                    color: "black"
+                    x: parent.width
+                    opacity: 0.5
+                }
             }
 
             Shotcut.TimelinePlayhead {
                 id: playhead
 
                 visible: timeline.position > -1
-                x: timeline.position * multitrack.scaleFactor - tracksFlickable.contentX - width / 2
+                x: root.snapToDevicePixel(timeline.position * multitrack.scaleFactor - tracksFlickable.contentX) - width / 2
                 y: 0
                 width: 16
                 height: 8
@@ -717,10 +792,11 @@ Rectangle {
         property alias text: bubbleHelpLabel.text
 
         function show(text) {
-            let point = application.mousePos;
-            point = parent.mapFromGlobal(point.x, point.y);
-            bubbleHelp.x = point.x + 20;
-            bubbleHelp.y = Math.max(point.y - 20, 0);
+            const mouse = application.mousePos;
+            // QQuickItem.mapFromGlobal() ignores the QQuickWidget offset in Qt 6.12, but mapToGlobal() does not.
+            const origin = parent.mapToGlobal(0, 0);
+            bubbleHelp.x = mouse.x - origin.x + 20;
+            bubbleHelp.y = Math.max(mouse.y - origin.y - 20, 0);
             bubbleHelp.text = text;
             if (bubbleHelp.state !== 'visible')
                 bubbleHelp.state = 'visible';
@@ -798,7 +874,7 @@ Rectangle {
             //  Clear previous blank selection
             model: multitrack
             rootIndex: trackDelegateModel.modelIndex(index)
-            height: Logic.trackHeight(audio)
+            height: Logic.trackHeight()
             isAudio: audio
             isMute: mute
             isCurrentTrack: timeline.currentTrack === index

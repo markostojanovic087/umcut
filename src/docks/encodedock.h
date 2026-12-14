@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2024 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -54,7 +54,7 @@ public:
     explicit EncodeDock(QWidget *parent = 0);
     ~EncodeDock();
 
-    void loadPresetFromProperties(Mlt::Properties &);
+    void loadPresetFromProperties(Mlt::Properties &, bool isDefault = false);
     bool isExportInProgress() const;
 
 signals:
@@ -119,6 +119,8 @@ private slots:
 
     void on_hwencodeCheckBox_clicked(bool checked);
 
+    void on_hwdecodeCheckBox_clicked(bool checked);
+
     void on_advancedCheckBox_clicked(bool checked);
 
     void on_fpsSpinner_editingFinished();
@@ -138,6 +140,10 @@ private slots:
     void on_aspectNumSpinner_valueChanged(int value);
 
     void on_aspectDenSpinner_valueChanged(int value);
+
+    void on_coverArtButton_clicked();
+
+    void on_hdrMetaButton_clicked();
 
 private:
     enum {
@@ -164,19 +170,15 @@ private:
     QStringList m_intraOnlyCodecs;
     QStringList m_losslessVideoCodecs;
     QStringList m_losslessAudioCodecs;
+    int m_hdrMaxCll{1000};
+    int m_hdrMaxFall{400};
+    int m_hdrMasterPreset{0}; // 0=BT.2020, 1=P3-D65
+    int m_hdrMaxLuminance{1000};
+    double m_hdrMinLuminance{0.01};
 
     void loadPresets();
     Mlt::Properties *collectProperties(int realtime, bool includeProfile = false);
-    void collectProperties(QDomElement &node, int realtime);
-    void setSubtitleProperties(QDomElement &node, Mlt::Producer *service);
-    QPoint addConsumerElement(
-        Mlt::Producer *service, QDomDocument &dom, const QString &target, int realtime, int pass);
-    MeltJob *convertReframe(Mlt::Producer *service,
-                            QTemporaryFile *tmp,
-                            const QString &target,
-                            int realtime,
-                            int pass,
-                            const QThread::Priority priority);
+    void addProcessingProperties(Mlt::Properties &properties);
     MeltJob *createMeltJob(Mlt::Producer *service,
                            const QString &target,
                            int realtime,
@@ -190,6 +192,7 @@ private:
     Mlt::Producer *fromProducer(bool usePlaylistBin = false) const;
     static void filterCodecParams(const QString &vcodec, QStringList &other);
     void onVideoCodecComboChanged(int index, bool ignorePreset = false, bool resetBframes = true);
+    void updateHdrMetaButton();
     bool checkForMissingFiles();
     QString &defaultFormatExtension();
     void initSpecialCodecLists();

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2023 Meltytech, LLC
+ * Copyright (c) 2021-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -67,6 +67,13 @@ Item {
         inputMethodHints: Qt.ImhFormattedNumbersOnly
         wheelEnabled: true
         anchors.fill: parent
+        onActiveFocusChanged: {
+            if (activeFocus) {
+                textInput.forceActiveFocus(focusReason);
+                if (focusReason === Qt.TabFocusReason || focusReason === Qt.BacktabFocusReason)
+                    textInput.selectAll();
+            }
+        }
         onValueChanged: {
             _blockSpinUpdate = true;
             root.value = value * 1 / _factor;
@@ -74,6 +81,12 @@ Item {
         }
         onValueModified: {
             root.valueModified();
+        }
+        function increaseValue() {
+            value = Math.min(value + stepSize, to);
+        }
+        function decreaseValue() {
+            value = Math.max(value - stepSize, from);
         }
         textFromValue: function (value, locale) {
             var realValue = value * 1 / _factor;
@@ -177,11 +190,11 @@ Item {
                     _blockTextUpdate = false;
                 }
                 Keys.onUpPressed: {
-                    spinbox.increase();
+                    spinbox.increaseValue();
                     root.valueModified();
                 }
                 Keys.onDownPressed: {
-                    spinbox.decrease();
+                    spinbox.decreaseValue();
                     root.valueModified();
                 }
 
@@ -192,9 +205,9 @@ Item {
                     onWheel: wheel => {
                         spinbox.stepSize = root.stepSize * _factor * (wheel.modifiers & Qt.ControlModifier ? 10 : 1);
                         if (wheel.angleDelta.y > 0)
-                            spinbox.increase();
+                            spinbox.increaseValue();
                         else
-                            spinbox.decrease();
+                            spinbox.decreaseValue();
                         root.valueModified();
                         spinbox.stepSize = root.stepSize * _factor;
                     }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2023 Meltytech, LLC
+ * Copyright (c) 2016-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,6 +21,7 @@
 #include "shotcut_mlt_properties.h"
 
 #include <MltProducer.h>
+#include <QByteArray>
 #include <QObject>
 #include <QRectF>
 #include <QString>
@@ -38,12 +39,14 @@ class QmlProducer : public QObject
     Q_PROPERTY(QString mlt_service READ mlt_service() NOTIFY producerChanged)
     Q_PROPERTY(QString hash READ hash() NOTIFY producerChanged)
     Q_PROPERTY(QString name READ name() NOTIFY producerChanged)
-    Q_PROPERTY(QVariant audioLevels READ audioLevels NOTIFY audioLevelsChanged)
     Q_PROPERTY(int fadeIn READ fadeIn NOTIFY producerChanged)
     Q_PROPERTY(int fadeOut READ fadeOut NOTIFY producerChanged)
     Q_PROPERTY(double speed READ speed NOTIFY producerChanged)
     Q_PROPERTY(int position READ position WRITE setPosition NOTIFY positionChanged)
     Q_PROPERTY(double displayAspectRatio READ displayAspectRatio NOTIFY producerChanged)
+    Q_PROPERTY(bool isAudio READ isAudio NOTIFY producerChanged)
+    Q_PROPERTY(bool isAdjustment READ isAdjustment NOTIFY producerChanged)
+    Q_PROPERTY(QString audioIndex READ audioIndex NOTIFY producerChanged)
 
 public:
     explicit QmlProducer(QObject *parent = 0);
@@ -63,7 +66,7 @@ public:
         return m_producer.is_valid() ? m_producer.get(kShotcutHashProperty) : QString();
     }
     QString name();
-    QVariant audioLevels();
+    const QByteArray *audioLevels();
     int fadeIn();
     int fadeOut();
     double speed();
@@ -71,9 +74,16 @@ public:
     void setPosition(int position);
     void seek(int position);
     Mlt::Producer &producer() { return m_producer; }
-    Q_INVOKABLE void audioLevelsReady(const QPersistentModelIndex &index);
+    Q_INVOKABLE Mlt::Producer *getMltProducer() { return &m_producer; }
     Q_INVOKABLE void remakeAudioLevels();
     double displayAspectRatio();
+    bool isAudio();
+    bool isAdjustment();
+    QString audioIndex()
+    {
+        return m_producer.is_valid() ? QString::fromLatin1(m_producer.get("audio_index"))
+                                     : QString();
+    }
     Q_INVOKABLE QString get(QString name, int position = -1);
     Q_INVOKABLE double getDouble(QString name, int position = -1);
     Q_INVOKABLE QRectF getRect(QString name, int position = -1);

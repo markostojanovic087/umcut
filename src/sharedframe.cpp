@@ -1,6 +1,5 @@
 /*
- * Copyright (c) 2015-2023 Meltytech, LLC
- * Author: Brian Matherly <code@brianmatherly.com>
+ * Copyright (c) 2015-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -77,9 +76,17 @@ Mlt::Frame SharedFrame::clone(bool audio, bool image, bool alpha) const
     Mlt::Frame cloneFrame(mlt_frame_init(NULL));
     cloneFrame.inherit(d->f);
     cloneFrame.set("_producer", d->f.get_data("_producer", size), size);
+    // inherit() copies strings only. The linear-light encoder looks this up.
+    size = 0;
+    if (void *transform = d->f.get_data("_color_transform", size))
+        cloneFrame.set("_color_transform", transform, 0);
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (41 << 8))
+    mlt_frame_copy_convert_image(cloneFrame.get_frame(), d->f.get_frame());
+#else
     cloneFrame.set("movit.convert", d->f.get_data("movit.convert", size), size);
     cloneFrame.set("_movit cpu_convert", d->f.get_data("_movit cpu_convert", size), size);
     cloneFrame.get_frame()->convert_image = d->f.get_frame()->convert_image;
+#endif
     cloneFrame.get_frame()->convert_audio = d->f.get_frame()->convert_audio;
 
     data = d->f.get_data("audio", size);
@@ -103,10 +110,13 @@ Mlt::Frame SharedFrame::clone(bool audio, bool image, bool alpha) const
     data = d->f.get_data("image", size);
     if (image && data) {
         if (!size) {
-            size = mlt_image_format_size(get_image_format(),
-                                         get_image_width(),
-                                         get_image_height(),
-                                         0);
+            mlt_image_s imageInfo = {};
+            mlt_image_set_values(&imageInfo,
+                                 nullptr,
+                                 get_image_format(),
+                                 get_image_width(),
+                                 get_image_height());
+            size = mlt_image_calculate_size(&imageInfo);
         }
         copy = mlt_pool_alloc(size);
         memcpy(copy, data, size);
@@ -119,7 +129,11 @@ Mlt::Frame SharedFrame::clone(bool audio, bool image, bool alpha) const
     }
 
     data = d->f.get_data("alpha", size);
-    if (alpha && data && d->f.get_int("format") != mlt_image_rgba) {
+    if (alpha && data && d->f.get_int("format") != mlt_image_rgba
+#if LIBMLT_VERSION_INT > ((7 << 16) + (34 << 8))
+        && d->f.get_int("format") != mlt_image_rgba64
+#endif
+    ) {
         if (!size) {
             size = get_image_width() * get_image_height();
         }
@@ -185,6 +199,8 @@ const uint8_t *SharedFrame::get_image(mlt_image_format format) const
     if (format == native_format) {
         // Native format is requested. Return frame image.
         image = (uint8_t *) d->f.get_image(format, width, height, 0);
+        if (format != native_format)
+            image = nullptr;
     } else {
         // Non-native format is requested. Return a cached converted image.
         const char *formatName = mlt_image_format_name(format);
@@ -214,7 +230,13 @@ const uint8_t *SharedFrame::get_image(mlt_image_format format) const
 
         // Get the image from the cache frame.
         // This will cause a conversion if it was just created.
+        // A Vulkan frame is not pixels. Callers such as the video scopes walk
+        // width * height from this pointer and do not check it, so only return
+        // a buffer that is actually the format they asked for.
+        const mlt_image_format requested = format;
         image = (uint8_t *) cacheFrame->get_image(format, width, height, 0);
+        if (!image || format != requested)
+            image = nullptr;
 
         nonConstData->m.unlock();
     }
@@ -241,13 +263,55 @@ int SharedFrame::get_audio_samples() const
     return d->f.get_int("audio_samples");
 }
 
-const int16_t *SharedFrame::get_audio() const
+const void *SharedFrame::get_audio(mlt_audio_format format) const
 {
-    mlt_audio_format format = get_audio_format();
+    mlt_audio_format native_format = get_audio_format();
     int frequency = get_audio_frequency();
     int channels = get_audio_channels();
-    int samples = get_audio_samples();
-    return (int16_t *) d->f.get_audio(format, frequency, channels, samples);
+    int sample_count = get_audio_samples();
+    void *audio = nullptr;
+
+    if (format == mlt_audio_none) {
+        format = native_format;
+    }
+
+    if (format == native_format) {
+        // Native format is requested. Return frame audio.
+        audio = d->f.get_audio(format, frequency, channels, sample_count);
+    } else {
+        // Non-native format is requested. Return a cached converted audio.
+        const char *formatName = mlt_audio_format_name(format);
+        // Convert to non-const so that the cache can be accessed/modified while
+        // under lock.
+        FrameData *nonConstData = const_cast<FrameData *>(d.data());
+
+        nonConstData->m.lock();
+
+        Mlt::Frame *cacheFrame = static_cast<Mlt::Frame *>(nonConstData->f.get_data(formatName));
+        if (cacheFrame == nullptr) {
+            // A cached audio does not exist, create one.
+            // Make a non-deep clone of the frame (including convert function)
+            mlt_frame cloneFrame = mlt_frame_clone(nonConstData->f.get_frame(), 0);
+            cloneFrame->convert_audio = nonConstData->f.get_frame()->convert_audio;
+            // Create a new cache frame
+            cacheFrame = new Mlt::Frame(cloneFrame);
+            // Release the reference on the clone
+            // (now it is owned by the cache frame)
+            mlt_frame_close(cloneFrame);
+            // Save the cache frame as a property under the name of the audio
+            // format for later use.
+            nonConstData->f.set(formatName, static_cast<void *>(cacheFrame), 0, destroyFrame);
+            // Break a circular reference
+            cacheFrame->clear("_cloned_frame");
+        }
+
+        // Get the audio from the cache frame.
+        // This will cause a conversion if it was just created.
+        audio = cacheFrame->get_audio(format, frequency, channels, sample_count);
+
+        nonConstData->m.unlock();
+    }
+    return audio;
 }
 
 Mlt::Producer *SharedFrame::get_original_producer()

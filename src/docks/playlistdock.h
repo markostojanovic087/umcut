@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -71,6 +71,8 @@ public:
     explicit PlaylistDock(QWidget *parent = 0);
     ~PlaylistDock();
     PlaylistModel *model() { return &m_model; }
+    QList<int> selection() const;
+    bool setSelection(const QList<int> &indexes);
     int position();
     void replaceClipsWithHash(const QString &hash, Mlt::Producer &producer);
     void getSelectionRange(int *start, int *end);
@@ -96,6 +98,9 @@ public slots:
     void onProducerModified();
     void onPlayerDragStarted();
     void onPlaylistModified();
+    void onItemUpdated(const QModelIndex &topLeft,
+                       const QModelIndex &bottomRight,
+                       const QVector<int> &roles);
     void onPlaylistCreated();
     void onPlaylistLoaded();
     void onPlaylistCleared();
@@ -138,6 +143,7 @@ private:
     void onInsertCutActionTriggered();
     void onUpdateActionTriggered();
     void onRemoveActionTriggered();
+    void onLogEventActionTriggered();
     void incrementIndex(int step);
     void setIndex(int row);
     void moveClipUp();

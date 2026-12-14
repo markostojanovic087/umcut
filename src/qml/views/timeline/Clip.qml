@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -28,11 +28,16 @@ Rectangle {
     property int inPoint: 0
     property int outPoint: 0
     property int clipDuration: 0
+    property int clipStart: 0
+    // Prefix sum of durations. The delegate reads model.start until the first
+    // layout stores it here, so a new clip does not paint at frame 0.
+    property int laidOutStart: 0
+    property bool hasLaidOutStart: false
     property bool isBlank: false
     property bool isAudio: false
     property bool isTransition: false
+    property bool isAdjustment: false
     property bool isFiltered: false
-    property var audioLevels
     property int fadeIn: 0
     property int fadeOut: 0
     property double gain: 0
@@ -40,15 +45,69 @@ Rectangle {
     property int trackIndex
     property int originalTrackIndex: trackIndex
     property int originalClipIndex: index
+    readonly property int readonlyClipIndex: index
     property int originalX: x
     property bool selected: false
     property string hash: ''
     property double speed: 1
     property string audioIndex: ''
+    readonly property bool hasAudio: parseInt(audioIndex) > -1 || audioIndex === 'all'
     property int group: -1
     property bool isTrackMute: false
-    property bool elided: (width < 15) || (x + width < tracksFlickable.contentX) || (x > tracksFlickable.contentX + tracksFlickable.width) || (y + height < 0) || (y > tracksFlickable.contentY + tracksFlickable.contentHeight)
-    property color clipColor: isBlank ? 'transparent' : isTransition ? 'mediumpurple' : isAudio ? 'darkseagreen' : root.shotcutBlue
+    // Pixel range from the model (start/duration * scale), not from item x/width.
+    readonly property real clipPx: clipStart * multitrack.scaleFactor
+    readonly property real clipPxW: clipDuration * multitrack.scaleFactor
+    // Off-screen clips shrink to a 1px stub to avoid huge item allocations.
+    // Narrow-but-visible clips must keep their real width (thin blue bars).
+    readonly property bool offScreen: {
+        if (Drag.active)
+            return false;
+        const pad = tracksFlickable.width;
+        const viewLeft = tracksFlickable.contentX - pad;
+        const viewRight = tracksFlickable.contentX + tracksFlickable.width + pad;
+        const clipTop = trackRoot.y + y;
+        const viewTop = tracksFlickable.contentY - pad;
+        const viewBottom = tracksFlickable.contentY + tracksFlickable.height + pad;
+        return (clipPx + clipPxW < viewLeft) || (clipPx > viewRight) || (clipTop + height < viewTop) || (clipTop > viewBottom);
+    }
+    property bool elided: offScreen || clipPxW < 15
+    property bool thumbnailsLoaded: false
+    readonly property int waveformMaxWidth: Math.max(application.maxTextureSize / 2, 2048)
+    readonly property int waveformFirstTile: {
+        if (elided || clipPxW <= 0)
+            return 0;
+        const localLeft = tracksFlickable.contentX - clipPx - tracksFlickable.width;
+        return Math.max(0, Math.floor(localLeft / waveformMaxWidth));
+    }
+    readonly property int waveformTileCount: {
+        if (elided || clipPxW <= 0 || isBlank || !settings.timelineShowWaveforms)
+            return 0;
+        if (!hasAudio)
+            return 0;
+        const localRight = tracksFlickable.contentX - clipPx + 2 * tracksFlickable.width;
+        const last = Math.min(Math.ceil(clipPxW / waveformMaxWidth), Math.ceil(Math.max(localRight, 0) / waveformMaxWidth));
+        return Math.min(8, Math.max(0, last - waveformFirstTile));
+    }
+    property color clipColor: isBlank ? 'transparent' : isTransition ? 'mediumpurple' : isAudio ? 'darkseagreen' : isAdjustment ? root.adjustmentClipColor : root.shotcutBlue
+    readonly property real _cornerRadius: settings.timelineRoundedCorners ? 6 : 0
+    property real _roundLeft: {
+        if (isBlank || !trackRoot || trackRoot.clipCount === 0)
+            return 0;
+        if (index === 0)
+            return _cornerRadius;
+        const prev = trackRoot.clipAt(index - 1);
+        return (prev && prev.isBlank) ? _cornerRadius : 0;
+    }
+    property real _roundRight: {
+        if (isBlank || !trackRoot)
+            return 0;
+        if (index === trackRoot.clipCount - 1)
+            return _cornerRadius;
+        const next = trackRoot ? trackRoot.clipAt(index + 1) : null;
+        return (next && next.isBlank) ? _cornerRadius : 0;
+    }
+    readonly property real _leftRoundedInset: _roundLeft / 2
+    readonly property real _rightRoundedInset: _roundRight / 2
 
     signal clicked(var clip, var mouse)
     signal clipRightClicked(var clip, var mouse)
@@ -61,6 +120,21 @@ Rectangle {
     signal trimmingOut(var clip, real delta, var mouse)
     signal trimmedOut(var clip)
 
+    function updateSkim(mouseArea, mouse) {
+        if (mouse.buttons === Qt.NoButton && mouse.modifiers === (Qt.ShiftModifier | Qt.AltModifier)) {
+            const point = mouseArea.mapToItem(clipRoot, mouse.x, mouse.y);
+            timeline.position = (clipRoot.x + point.x) / multitrack.scaleFactor;
+            scrubMouseArea.skim = true;
+            bubbleHelp.hide();
+            return true;
+        }
+        return false;
+    }
+
+    function clearSkim() {
+        scrubMouseArea.skim = false;
+    }
+
     function reparent(track) {
         parent = track;
         isAudio = track.isAudio;
@@ -71,12 +145,8 @@ Rectangle {
     function generateWaveform(force) {
         if (!waveform.visible && !force)
             return;
-
-        // This is needed to make the model have the correct count.
-        // Model as a property expression is not working in all cases.
-        waveformRepeater.model = Math.ceil(clipRoot.width / waveform.maxWidth);
-        for (var i = 0; i < waveformRepeater.count; i++)
-            waveformRepeater.itemAt(0).update();
+        for (let i = 0; i < waveformRepeater.count; i++)
+            waveformRepeater.itemAt(i).update();
     }
 
     function updateThumbnails() {
@@ -93,19 +163,63 @@ Rectangle {
     }
 
     function imagePath(time) {
-        if (isAudio || isBlank || isTransition)
+        if (isAudio || isBlank || isTransition || isAdjustment)
             return '';
         else
             return 'image://thumbnail/' + hash + '/' + mltService + '/' + clipResource + '#' + time;
     }
 
-    border.color: (selected || Drag.active || trackIndex != originalTrackIndex) ? group < 0 ? 'red' : 'white' : 'black'
-    border.width: isBlank && !selected ? 0 : 1
-    clip: true
+    // Match the timeline gain line to the clip gain filter's dB range.
+    function gainLineY(gainValue) {
+        const normalizedGain = Math.max(0, Math.min((gainValue + 70) / 80, 1));
+        return clipRoot.height - waveform.height * normalizedGain;
+    }
+
+    // Keep timeline drag values aligned with the filter UI's 0.1 dB resolution.
+    function quantizedGain(gainValue) {
+        return Math.round(gainValue * 10) / 10;
+    }
+
+    function considerThumbnails() {
+        if (!elided && !isBlank && !isAudio && !isTransition && !isAdjustment && settings.timelineShowThumbnails)
+            thumbnailsLoaded = true;
+    }
+
+    // A radius of 0 must stay unset. Qt still uses the rounded-rectangle
+    // border path when a corner radius property is set, and that path draws
+    // the left and right edges thinner than a straight border at high DPI.
+    function optionalCornerRadius(radius) {
+        return radius > 0 ? radius : undefined;
+    }
+
+    topLeftRadius: optionalCornerRadius(_roundLeft)
+    bottomLeftRadius: optionalCornerRadius(_roundLeft)
+    topRightRadius: optionalCornerRadius(_roundRight)
+    bottomRightRadius: optionalCornerRadius(_roundRight)
+    onElidedChanged: considerThumbnails()
+    Component.onCompleted: considerThumbnails()
+
+    Connections {
+        target: settings
+        function onTimelineShowThumbnailsChanged() {
+            considerThumbnails();
+        }
+    }
+
+    border.color: (selected || Drag.active || trackIndex != originalTrackIndex) ? group < 0 ? application.playheadColor : 'white' : 'black'
+    border.width: (isBlank && !selected) ? 0 : 1
+    clip: !offScreen && clipPxW < 4096
+    color: clipColor
+    gradient: offScreen ? null : clipGradient
+    width: offScreen ? 1 : clipPxW
     Drag.active: mouseArea.drag.active
     Drag.proposedAction: Qt.MoveAction
     opacity: Drag.active ? 0.5 : 1
-    onAudioLevelsChanged: generateWaveform(false)
+
+    Binding on x {
+        value: clipRoot.clipPx
+        when: !clipRoot.Drag.active
+    }
     states: [
         State {
             name: 'normal'
@@ -157,11 +271,17 @@ Rectangle {
         onEntered: {
             nameHoverTimer.start();
         }
-        onPositionChanged: {
+        onPositionChanged: mouse => {
+            if (clipRoot.updateSkim(clipNameHover, mouse)) {
+                nameHoverTimer.stop();
+                return;
+            }
+            clipRoot.clearSkim();
             bubbleHelp.hide();
             nameHoverTimer.restart();
         }
         onExited: {
+            clipRoot.clearSkim();
             nameHoverTimer.stop();
             bubbleHelp.hide();
         }
@@ -202,6 +322,8 @@ Rectangle {
         id: mouseArea
 
         property int startX
+        // drag.active is cleared before onReleased; remember that a real drag happened.
+        property bool dragActivated: false
 
         anchors.fill: parent
         enabled: !isBlank
@@ -218,14 +340,27 @@ Rectangle {
             originalTrackIndex = trackIndex;
             originalClipIndex = index;
             startX = parent.x;
+            dragActivated = false;
             clipRoot.forceActiveFocus();
             clipRoot.clicked(clipRoot, mouse);
         }
         onPositionChanged: mouse => {
-            if (mouse.y < 0 && trackIndex > 0)
+            // Handle vertical drag (track change) regardless of horizontal drag.active,
+            // since drag.axis is XAxis and purely vertical moves never activate drag.
+            if (mouse.y < 0 && trackIndex > 0) {
+                dragActivated = true;
                 parent.draggedToTrack(clipRoot, -1);
-            else if (mouse.y > height && (trackIndex + 1) < root.trackCount)
+            } else if (mouse.y > height && (trackIndex + 1) < root.trackCount) {
+                dragActivated = true;
                 parent.draggedToTrack(clipRoot, 1);
+            }
+            // Ignore horizontal movement below the drag threshold. Otherwise magnet
+            // snap can nudge clip.x during a click-to-select, and at default zoom a
+            // sub-pixel nudge is already 1–2 frames — committing that creates a tiny
+            // transition.
+            if (!drag.active)
+                return;
+            dragActivated = true;
             parent.dragged(clipRoot, mouse);
         }
         onReleased: mouse => {
@@ -239,7 +374,12 @@ Rectangle {
                 doubleClickTimer.isFirstRelease = false;
                 parent.y = 0;
                 var delta = parent.x - startX;
-                if (Math.abs(delta) >= 1 || trackIndex !== originalTrackIndex) {
+                // At low zoom, magnet snap may move by <1px while changing the
+                // frame. Commit when the frame changes, not only when abs(delta)>=1.
+                // Require a real drag so click-to-select cannot commit a frame nudge.
+                var startFrame = Math.round(startX / multitrack.scaleFactor);
+                var frame = Math.round(parent.x / multitrack.scaleFactor);
+                if (trackIndex !== originalTrackIndex || (dragActivated && (Math.abs(delta) >= 1 || frame !== startFrame))) {
                     parent.moved(clipRoot);
                     originalX = parent.x;
                     originalTrackIndex = trackIndex;
@@ -275,73 +415,90 @@ Rectangle {
     Image {
         id: outThumbnail
 
-        visible: !elided && !isBlank && settings.timelineShowThumbnails && parent.height > 20 && x > inThumbnail.width
+        visible: !elided && !isBlank && !isAdjustment && settings.timelineShowThumbnails && parent.height > 20 && x > inThumbnail.width
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.topMargin: parent.border.width
-        anchors.rightMargin: parent.border.width
+        anchors.rightMargin: parent.border.width + _rightRoundedInset
         anchors.bottom: parent.bottom
         anchors.bottomMargin: parent.height / 2
         width: height * 16 / 9
         fillMode: Image.PreserveAspectFit
-        source: imagePath(outPoint)
+        source: clipRoot.thumbnailsLoaded ? imagePath(outPoint) : ''
     }
 
     Image {
         id: inThumbnail
 
-        visible: !elided && !isBlank && settings.timelineShowThumbnails && parent.height > 20
+        visible: !elided && !isBlank && !isAdjustment && settings.timelineShowThumbnails && parent.height > 20
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.topMargin: parent.border.width
-        anchors.leftMargin: parent.border.width
+        anchors.leftMargin: parent.border.width + _leftRoundedInset
+        anchors.rightMargin: parent.border.width
         anchors.bottom: parent.bottom
         anchors.bottomMargin: parent.height / 2
         width: height * 16 / 9
         fillMode: Image.PreserveAspectFit
-        source: imagePath(inPoint)
+        source: clipRoot.thumbnailsLoaded ? imagePath(inPoint) : ''
     }
 
-    Shotcut.TimelineTransition {
-        property var color: isAudio ? 'darkseagreen' : root.shotcutBlue
-
-        visible: !elided && isTransition
+    Loader {
         anchors.fill: parent
-        colorA: color
-        colorB: clipRoot.selected ? Qt.darker(color) : Qt.lighter(color)
+        active: !elided && isTransition
+        sourceComponent: transitionComponent
     }
 
-    Row {
+    Component {
+        id: transitionComponent
+
+        Shotcut.TimelineTransition {
+            property var color: isAudio ? 'darkseagreen' : root.shotcutBlue
+
+            anchors.fill: parent
+            anchors.margins: selected ? parent.border.width : 0
+            colorA: color
+            colorB: clipRoot.selected ? Qt.darker(color) : Qt.lighter(color)
+        }
+    }
+
+    Item {
         id: waveform
 
-        readonly property int maxWidth: Math.max(application.maxTextureSize / 2, 2048)
+        readonly property real leftOffset: Math.max(_leftRoundedInset, parent.border.width)
+        readonly property real rightOffset: Math.max(_rightRoundedInset, parent.border.width)
+        readonly property real availableWidth: Math.max(0, clipRoot.width - leftOffset - rightOffset)
 
-        visible: !elided && !isBlank && settings.timelineShowWaveforms && (parseInt(audioIndex) > -1 || audioIndex === 'all')
-        height: (isAudio || parent.height <= 20) ? parent.height : parent.height / 2
+        visible: !elided && !isBlank && settings.timelineShowWaveforms && hasAudio
+        height: (isAudio || parent.height <= 20) ? parent.height - (_cornerRadius / 2) : parent.height / 2
         anchors.left: parent.left
+        anchors.right: parent.right
         anchors.bottom: parent.bottom
-        anchors.margins: parent.border.width
+        anchors.leftMargin: leftOffset
+        anchors.rightMargin: rightOffset
+        anchors.bottomMargin: parent.border.width
         opacity: isTrackMute ? 0.2 : 0.7
 
         Repeater {
             id: waveformRepeater
 
-            model: Math.ceil(clipRoot.width / waveform.maxWidth)
+            model: clipRoot.waveformTileCount
 
             Shotcut.TimelineWaveform {
-
-                // right edge
-                // left edge
-                // bottom edge
                 property int channels: 2
+                property int tileIndex: clipRoot.waveformFirstTile + index
 
-                width: Math.min(clipRoot.width, waveform.maxWidth)
+                trackIndex: clipRoot.trackIndex
+                clipIndex: clipRoot.readonlyClipIndex
+                x: tileIndex * waveformMaxWidth
+                width: Math.min(waveformMaxWidth, waveform.availableWidth - x)
                 height: waveform.height
                 fillColor: clipColor
-                inPoint: Math.round((clipRoot.inPoint + index * waveform.maxWidth / timeScale) * speed) * channels
+                inPoint: Math.round((clipRoot.inPoint + tileIndex * waveformMaxWidth / timeScale) * speed) * channels
                 outPoint: inPoint + Math.round(width / timeScale * speed) * channels
-                levels: audioLevels
-                active: ((clipRoot.x + x + width) > tracksFlickable.contentX) && ((clipRoot.x + x) < tracksFlickable.contentX + tracksFlickable.width) && ((trackRoot.y + y + height) > tracksFlickable.contentY) && ((trackRoot.y + y) < tracksFlickable.contentY + tracksFlickable.height) // top edge
+                active: ((clipRoot.x + x + width) > tracksFlickable.contentX) && ((clipRoot.x + x) < tracksFlickable.contentX + tracksFlickable.width) && ((trackRoot.y + y + height) > tracksFlickable.contentY) && ((trackRoot.y + y) < tracksFlickable.contentY + tracksFlickable.height)
+
+                Component.onCompleted: connectToModel()
             }
         }
     }
@@ -350,38 +507,76 @@ Rectangle {
         id: audioPeakLine
 
         width: parent.width - parent.border.width * 2
-        visible: !elided && waveform.visible && !isTransition && parent.height > 25
-        height: audioPeakMouseArea.drag.active ? 2 : 1
+        visible: waveform.visible && !isTransition && parent.height > 35
+        height: audioPeakMouseArea.dragging ? 2 : 1
         anchors.left: parent.left
         anchors.leftMargin: parent.border.width
-        property real yOffset: 0
-        y: clipRoot.height - waveform.height * Math.min((gain + 72) / 80, 1) + yOffset
-        color: audioPeakMouseArea.enabled ? audioPeakMouseArea.drag.active ? Qt.lighter(parent.color) : Qt.darker(clipColor) : Qt.darker(parent.color)
+        y: clipRoot.gainLineY(gain)
+        color: audioPeakMouseArea.enabled ? audioPeakMouseArea.dragging ? Qt.lighter(parent.color) : Qt.darker(clipColor) : 'gray'
         opacity: waveform.opacity
 
         MouseArea {
             id: audioPeakMouseArea
 
+            property bool dragging: false
+            property real lastMappedY: 0
+
             enabled: adjustGainEnabled && settings.timelineAdjustGain
+            hoverEnabled: true
             anchors.fill: parent
             anchors.topMargin: -2
             anchors.bottomMargin: -2
             cursorShape: enabled ? Qt.SizeVerCursor : mouseArea.cursorShape
-            drag.axis: Drag.YAxis
-            drag.target: parent
-            drag.minimumY: clipRoot.height - waveform.height
-            drag.maximumY: clipRoot.height
-            onPositionChanged: {
-                let y = parent.y - (clipRoot.height - waveform.height);
-                let value = (waveform.height - Math.max(0, Math.min(y, waveform.height))) / waveform.height;
-                let gain = -80 /* dB */ * (1 - value) + 10;
-                if (!timeline.changeGain(trackIndex, index, gain)) {
-                    // force y's expression to re-evaluate
-                    parent.yOffset = 0.1;
-                    parent.yOffset = 0;
+            onPressed: mouse => {
+                if (!(mouse.modifiers & Qt.ControlModifier) || !(mouse.modifiers & Qt.AltModifier)) {
+                    mouse.accepted = false;
+                    return;
+                }
+                root.stopScrolling = true;
+                dragging = true;
+                lastMappedY = mapToItem(clipRoot, mouse.x, mouse.y).y;
+                parent.y = parent.y; // break binding for manual positioning
+            }
+            onReleased: {
+                root.stopScrolling = false;
+                dragging = false;
+                parent.y = Qt.binding(() => clipRoot.gainLineY(clipRoot.gain));
+            }
+            onPositionChanged: mouse => {
+                if (clipRoot.updateSkim(audioPeakMouseArea, mouse))
+                    return;
+                clipRoot.clearSkim();
+                if (!dragging)
+                    return;
+                let currentY = mapToItem(clipRoot, mouse.x, mouse.y).y;
+                let delta = currentY - lastMappedY;
+                lastMappedY = currentY;
+                let newY = Math.max(clipRoot.height - waveform.height, Math.min(clipRoot.height, parent.y + delta));
+                parent.y = newY;
+                let relY = newY - (clipRoot.height - waveform.height);
+                let value = (waveform.height - Math.max(0, Math.min(relY, waveform.height))) / waveform.height;
+                let gainVal = clipRoot.quantizedGain(-80 /* dB */ * (1 - value) + 10);
+                if (!timeline.changeGain(trackIndex, index, gainVal))
+                    parent.y = Qt.binding(() => clipRoot.gainLineY(clipRoot.gain));
+            }
+            onExited: clipRoot.clearSkim()
+            onDoubleClicked: timeline.changeGain(trackIndex, index, 0)
+
+            ToolTip {
+                visible: adjustGainEnabled && (parent.containsMouse || parent.dragging)
+                text: clipRoot.quantizedGain(clipRoot.gain).toFixed(1) + ' dB' + (parent.dragging ? '' : "\n" + qsTr('Hold %1 to adjust\n%1 double-click to reset').arg(application.OS === 'macOS' ? '⌥⌘' : 'Ctrl+Alt'))
+                delay: parent.pressed ? 0 : 500
+                timeout: parent.pressed ? -1 : 5000
+                onVisibleChanged: {
+                    if (visible) {
+                        const mouse = application.mousePos;
+                        // QQuickItem.mapFromGlobal() ignores the QQuickWidget offset in Qt 6.12, but mapToGlobal() does not.
+                        const origin = parent.mapToGlobal(0, 0);
+                        x = mouse.x - origin.x + 20;
+                        y = Math.max(mouse.y - origin.y - 20, 0);
+                    }
                 }
             }
-            onDoubleClicked: timeline.changeGain(trackIndex, index, 0);
         }
     }
 
@@ -394,7 +589,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.topMargin: parent.border.width
-        anchors.leftMargin: parent.border.width + ((isAudio || !settings.timelineShowThumbnails) ? filtersIcon.enabledWidth : inThumbnail.width + filtersIcon.width)
+        anchors.leftMargin: parent.border.width + _leftRoundedInset + ((isAudio || isAdjustment || !settings.timelineShowThumbnails) ? filtersIcon.enabledWidth : (inThumbnail.width + filtersIcon.width))
         width: label.width + 2
         height: label.height
     }
@@ -404,14 +599,14 @@ Rectangle {
 
         text: clipName
         visible: !elided && !isBlank && !isTransition
+        width: Math.min(implicitWidth, parent.width - leftLabelBackground.anchors.leftMargin - _rightRoundedInset - 2 * parent.border.width)
         font.pointSize: 8
         color: 'black'
 
         anchors {
             top: parent.top
             left: leftLabelBackground.left
-            topMargin: parent.border.width + 1
-            leftMargin: parent.border.width + 1
+            margins: parent.border.width
         }
     }
 
@@ -424,7 +619,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.right: parent.right
         anchors.topMargin: parent.border.width
-        anchors.rightMargin: parent.border.width + ((isAudio || !settings.timelineShowThumbnails) ? 0 : outThumbnail.width) + 2
+        anchors.rightMargin: parent.border.width + _rightRoundedInset + ((isAudio || isAdjustment || !settings.timelineShowThumbnails) ? 0 : outThumbnail.width)
         width: labelRight.width + 2
         height: labelRight.height
     }
@@ -433,7 +628,7 @@ Rectangle {
         id: labelRight
 
         text: clipName
-        visible: !elided && !isBlank && !isTransition && parent.width > ((settings.timelineShowThumbnails ? 2 * outThumbnail.width : 0) + 3 * label.width)
+        visible: !elided && !isBlank && !isTransition && parent.width > (((settings.timelineShowThumbnails && !isAdjustment) ? 2 * outThumbnail.width : 0) + 3 * label.width)
         font.pointSize: 8
         color: 'black'
 
@@ -458,7 +653,7 @@ Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.topMargin: parent.border.width
-        anchors.leftMargin: parent.border.width + ((isAudio || !settings.timelineShowThumbnails) ? (enabled ? width : 0) : inThumbnail.width)
+        anchors.leftMargin: parent.border.width + _leftRoundedInset + ((isAudio || isAdjustment || !settings.timelineShowThumbnails) ? (enabled ? width : 0) : inThumbnail.width)
         width: visible ? label.height : 0
         height: label.height
         padding: 0
@@ -482,9 +677,11 @@ Rectangle {
         visible: !elided && !isBlank && !isTransition
         width: parent.fadeIn * timeScale
         height: parent.height - parent.border.width * 2
+        cornerRadius: _roundLeft
         anchors.left: parent.left
         anchors.top: parent.top
-        anchors.margins: parent.border.width
+        anchors.leftMargin: parent.border.width
+        anchors.topMargin: parent.border.width
         opacity: 0.5
     }
 
@@ -521,7 +718,10 @@ Rectangle {
             drag.minimumX: 0
             drag.maximumX: clipRoot.width
             onEntered: parent.opacity = 0.7
-            onExited: parent.opacity = 0
+            onExited: {
+                clipRoot.clearSkim();
+                parent.opacity = 0;
+            }
             onPressed: {
                 root.stopScrolling = true;
                 startX = parent.x;
@@ -535,6 +735,9 @@ Rectangle {
                 bubbleHelp.hide();
             }
             onPositionChanged: mouse => {
+                if (clipRoot.updateSkim(fadeInMouseArea, mouse))
+                    return;
+                clipRoot.clearSkim();
                 if (mouse.buttons === Qt.LeftButton) {
                     var delta = Math.round((parent.x - startX) / timeScale);
                     var duration = Math.min(Math.max(0, startFadeIn + delta), clipDuration);
@@ -573,9 +776,11 @@ Rectangle {
         visible: !elided && !isBlank && !isTransition
         width: parent.fadeOut * timeScale
         height: parent.height - parent.border.width * 2
+        cornerRadius: _roundRight
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: parent.border.width
+        anchors.rightMargin: parent.border.width
+        anchors.topMargin: parent.border.width
         opacity: 0.5
 
         transform: Scale {
@@ -615,7 +820,10 @@ Rectangle {
             drag.minimumX: -width - 1
             drag.maximumX: clipRoot.width
             onEntered: parent.opacity = 0.7
-            onExited: parent.opacity = 0
+            onExited: {
+                clipRoot.clearSkim();
+                parent.opacity = 0;
+            }
             onPressed: {
                 root.stopScrolling = true;
                 startX = parent.x;
@@ -629,6 +837,9 @@ Rectangle {
                 bubbleHelp.hide();
             }
             onPositionChanged: mouse => {
+                if (clipRoot.updateSkim(fadeOutMouseArea, mouse))
+                    return;
+                clipRoot.clearSkim();
                 if (mouse.buttons === Qt.LeftButton) {
                     var delta = Math.round((startX - parent.x) / timeScale);
                     var duration = Math.min(Math.max(0, startFadeOut + delta), clipDuration);
@@ -664,7 +875,7 @@ Rectangle {
     Rectangle {
         id: trimIn
 
-        enabled: trimInMouseArea.drag.active || (!elided && !isBlank && !isTransition)
+        enabled: trimInMouseArea.drag.active || (!elided && !isBlank)
         anchors.left: parent.left
         anchors.leftMargin: 0
         height: parent.height
@@ -698,6 +909,9 @@ Rectangle {
                 parent.opacity = 0;
             }
             onPositionChanged: mouse => {
+                if (clipRoot.updateSkim(trimInMouseArea, mouse))
+                    return;
+                clipRoot.clearSkim();
                 if (mouse.buttons === Qt.LeftButton) {
                     var newX = mapToItem(null, x, y).x;
                     var delta = Math.round((newX - startX) / timeScale);
@@ -709,14 +923,17 @@ Rectangle {
                 }
             }
             onEntered: parent.opacity = 0.5
-            onExited: parent.opacity = 0
+            onExited: {
+                clipRoot.clearSkim();
+                parent.opacity = 0;
+            }
         }
     }
 
     Rectangle {
         id: trimOut
 
-        enabled: trimOutMouseArea.drag.active || (!elided && !isBlank && !isTransition)
+        enabled: trimOutMouseArea.drag.active || (!elided && !isBlank)
         anchors.right: parent.right
         anchors.rightMargin: 0
         height: parent.height
@@ -748,6 +965,9 @@ Rectangle {
                 clipRoot.trimmedOut(clipRoot);
             }
             onPositionChanged: mouse => {
+                if (clipRoot.updateSkim(trimOutMouseArea, mouse))
+                    return;
+                clipRoot.clearSkim();
                 if (mouse.buttons === Qt.LeftButton) {
                     var newDuration = Math.round((parent.x + parent.width) / timeScale);
                     var delta = duration - newDuration;
@@ -759,7 +979,10 @@ Rectangle {
                 }
             }
             onEntered: parent.opacity = 0.5
-            onExited: parent.opacity = 0
+            onExited: {
+                clipRoot.clearSkim();
+                parent.opacity = 0;
+            }
         }
     }
 
@@ -777,7 +1000,9 @@ Rectangle {
         }
     }
 
-    gradient: Gradient {
+    Gradient {
+        id: clipGradient
+
         GradientStop {
             id: gradientStop
 
@@ -791,5 +1016,18 @@ Rectangle {
             position: 1
             color: clipColor
         }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        visible: settings.timelineRoundedCorners
+        color: 'transparent'
+        border.color: clipRoot.border.color
+        border.width: clipRoot.border.width
+        topLeftRadius: optionalCornerRadius(_roundLeft)
+        bottomLeftRadius: optionalCornerRadius(_roundLeft)
+        topRightRadius: optionalCornerRadius(_roundRight)
+        bottomRightRadius: optionalCornerRadius(_roundRight)
+        z: 10
     }
 }

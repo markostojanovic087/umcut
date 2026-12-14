@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -42,9 +42,12 @@
 #include <QtWidgets>
 
 #include <limits>
+#include <unistd.h>
 
 static const auto kHandleSeconds = 15.0;
 static const auto kAbsoluteAudioIndex = "audio_index";
+static const auto kAudioMediaType = QLatin1String("audio");
+static const auto kVideoMediaType = QLatin1String("video");
 
 AvformatProducerWidget::AvformatProducerWidget(QWidget *parent)
     : QWidget(parent)
@@ -53,8 +56,27 @@ AvformatProducerWidget::AvformatProducerWidget(QWidget *parent)
     , m_recalcDuration(true)
 {
     ui->setupUi(this);
+#if LIBMLT_VERSION_INT < ((7 << 16) + (37 << 8))
+    ui->lutLabel->hide();
+    ui->lutValueLabel->hide();
+    ui->lutButton->hide();
+    ui->lutPasteButton->hide();
+    ui->lutCopyButton->hide();
+    ui->lutClearButton->hide();
+#else
+    ui->lutButton->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
+    ui->lutButton->setText(QString());
+    ui->lutPasteButton->setIcon(QIcon::fromTheme("edit-paste"));
+    ui->lutCopyButton->setIcon(QIcon::fromTheme("edit-copy"));
+    ui->lutClearButton->setIcon(style()->standardIcon(QStyle::SP_LineEditClearButton));
+    ui->lutClearButton->setText(QString());
+#endif
     ui->timelineDurationText->setFixedWidth(ui->durationSpinBox->width());
     ui->filenameLabel->setFrame(true);
+#ifndef EXTERNAL_LAUNCHERS
+    delete ui->openWithButton;
+#endif
+
     Util::setColorsToHighlight(ui->filenameLabel, QPalette::Base);
     connect(ui->applySpeedButton, SIGNAL(clicked()), SLOT(on_speedSpinBox_editingFinished()));
     connect(this,
@@ -170,7 +192,7 @@ void AvformatProducerWidget::keyPressEvent(QKeyEvent *event)
 void AvformatProducerWidget::onProducerChanged(Mlt::Producer *producer)
 {
     if (producer->get_producer() == m_producer->get_producer()) {
-        if (Settings.playerGPU()) {
+        if (Settings.isMovit()) {
             QTimer::singleShot(50, this, &AvformatProducerWidget::reloadProducerValues);
         } else {
             auto task = new ProbeTask(producer);
@@ -208,7 +230,7 @@ void AvformatProducerWidget::reopen(Mlt::Producer *p)
         int n = p->filter_count();
         for (int j = 0; j < n; j++) {
             QScopedPointer<Mlt::Filter> filter(p->filter(j));
-            if (filter && filter->is_valid() && !filter->get_int("_loader")) {
+            if (Util::isUserFilter(filter.data())) {
                 in = qMin(qRound(filter->get_in() * speedRatio), length - 1);
                 out = qMin(qRound(filter->get_out() * speedRatio), length - 1);
                 filter->set_in_and_out(in, out);
@@ -242,9 +264,18 @@ void AvformatProducerWidget::reopen(Mlt::Producer *p)
 void AvformatProducerWidget::recreateProducer(bool getFrame)
 {
     Mlt::Producer *p = newProducer(MLT.profile());
+    if (!p || !p->is_valid()) {
+        // retry
+        QTimer::singleShot(1000, this, [&]() { p = newProducer(MLT.profile()); });
+    }
+    if (!p || !p->is_valid()) {
+        LOG_ERROR() << "failed to recreate producer for:"
+                           + Util::GetFilenameFromProducer(producer());
+        return;
+    }
     Util::passProducerProperties(m_producer.data(), p);
     Util::updateCaption(p);
-    Mlt::Controller::copyFilters(*m_producer, *p);
+    Mlt::Controller::copyFilters(*m_producer, *p, false, MLT.FILTER_INDEX_ALL);
     if (m_producer->get(kMultitrackItemProperty)) {
         int length = ui->durationSpinBox->value();
         int in = m_producer->get_in();
@@ -267,11 +298,18 @@ void AvformatProducerWidget::recreateProducer(bool getFrame)
     } else {
         reopen(p);
     }
+    if (m_watcher) {
+        m_watcher.reset(new QFileSystemWatcher({Util::GetFilenameFromProducer(producer())}));
+        connect(m_watcher.get(),
+                &QFileSystemWatcher::fileChanged,
+                this,
+                &AvformatProducerWidget::on_reloadButton_clicked);
+    }
 }
 
 void AvformatProducerWidget::reloadProducerValues()
 {
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         m_producer->probe();
     int tabIndex = ui->tabWidget->currentIndex();
     ui->tabWidget->setTabEnabled(0, false);
@@ -320,6 +358,10 @@ void AvformatProducerWidget::reloadProducerValues()
     ui->convertButton->setEnabled(exists);
     ui->reverseButton->setEnabled(exists);
     ui->proxyButton->setEnabled(exists);
+    ui->lutValueLabel->setEnabled(exists);
+    ui->lutButton->setEnabled(exists);
+    ui->lutPasteButton->setEnabled(exists);
+    ui->lutClearButton->setEnabled(exists);
 
     // populate the track combos
     int n = m_producer->get_int("meta.media.nb_streams");
@@ -380,6 +422,8 @@ void AvformatProducerWidget::reloadProducerValues()
                     break;
                 case 9:
                 case 10:
+                case 2020:
+                case 2021:
                     csString = "ITU-R BT.2020";
                     break;
                 }
@@ -545,6 +589,17 @@ void AvformatProducerWidget::reloadProducerValues()
         color_range = m_producer->get_int("force_full_range");
     ui->rangeComboBox->setCurrentIndex(color_range);
 
+    const QString lutPath = QString::fromUtf8(m_producer->get("lut"));
+    if (lutPath.isEmpty()) {
+        ui->lutValueLabel->setText(QString());
+        ui->lutValueLabel->setToolTip(QString());
+    } else {
+        const QString fileName = QFileInfo(lutPath).fileName();
+        ui->lutValueLabel->setText(fileName);
+        ui->lutValueLabel->setToolTip(QDir::toNativeSeparators(lutPath));
+    }
+    ui->lutClearButton->setEnabled(ui->lutClearButton->isEnabled() && !lutPath.isEmpty());
+
     if (populateTrackCombos) {
         for (int i = 0; i < m_producer->count(); i++) {
             QString name(m_producer->get_name(i));
@@ -597,7 +652,10 @@ void AvformatProducerWidget::on_scanComboBox_activated(int index)
             // We need to set these force_ properties as a string so they can be properly removed
             // by setting them NULL.
             m_producer->set("force_progressive", QString::number(index).toLatin1().constData());
-        emit producerChanged(producer());
+        if (Settings.playerPreviewHardwareDecoder() && Settings.playerPreviewScale() > 0)
+            recreateProducer();
+        else
+            emit producerChanged(producer());
     }
 }
 
@@ -658,6 +716,29 @@ void AvformatProducerWidget::on_speedSpinBox_editingFinished()
     }
     m_recalcDuration = true;
     recreateProducer();
+}
+
+void AvformatProducerWidget::on_timelineDurationText_editingFinished()
+{
+    if (!m_producer || !m_producer->get(kFilterInProperty))
+        return;
+    int newDuration = m_producer->time_to_frames(
+        ui->timelineDurationText->text().toLatin1().constData());
+    if (newDuration <= 0) {
+        updateDuration();
+        return;
+    }
+    int frameIn = m_producer->get_int(kFilterInProperty);
+    int newFrameOut = qMin(frameIn + newDuration - 1, m_producer->get_length() - 1);
+    int currentFrameOut = m_producer->get_int(kFilterOutProperty);
+    if (newFrameOut == currentFrameOut) {
+        updateDuration();
+        return;
+    }
+    m_producer->set(kNewFrameOutProperty, newFrameOut);
+    emit producerChanged(producer());
+    m_producer->Mlt::Properties::clear(kNewFrameOutProperty);
+    updateDuration();
 }
 
 void AvformatProducerWidget::on_pitchCheckBox_stateChanged(int state)
@@ -772,7 +853,8 @@ void AvformatProducerWidget::on_actionFFmpegConvert_triggered()
                ui->scanComboBox->currentIndex(),
                this);
     dialog.setWindowModality(QmlApplication::dialogModality());
-    dialog.set709Convert(ui->videoTableWidget->item(5, 1)->data(Qt::UserRole).toInt() > 7);
+    dialog.set709Convert(!Settings.isHdrCompatibleProcessingMode()
+                         && ui->videoTableWidget->item(5, 1)->data(Qt::UserRole).toInt() > 7);
     dialog.showSubClipCheckBox();
     auto fps = Util::getAndroidFrameRate(m_producer.get());
     if (fps > 0.0)
@@ -1069,7 +1151,10 @@ void AvformatProducerWidget::on_reverseButton_clicked()
                                       .arg(fi.path(), fi.completeBaseName(), ffmpegSuffix);
             QTemporaryFile tmp(tmpFileName);
             tmp.setAutoRemove(false);
-            tmp.open();
+            if (!tmp.open()) {
+                LOG_ERROR() << "Unable to open temporary file for reverse conversion"
+                            << tmpFileName;
+            }
             tmp.close();
             tmpFileName = tmp.fileName();
 
@@ -1205,7 +1290,7 @@ void AvformatProducerWidget::on_actionExtractSubtitles_triggered()
     for (int i = 0; i < nb_streams; i++) {
         QString key = QStringLiteral("meta.media.%1.codec.name").arg(i);
         QString codec(m_producer->get(key.toLatin1().constData()));
-        if (codec == "srt") {
+        if (codec == "srt" || codec == "mov_text" || codec == "ssa") {
             subtitleCount++;
             QString langKey = QStringLiteral("meta.attr.%1.stream.language.markup").arg(i);
             QString lang(m_producer->get(langKey.toLatin1().constData()));
@@ -1216,7 +1301,7 @@ void AvformatProducerWidget::on_actionExtractSubtitles_triggered()
             }
         }
     }
-    QString caption = tr("Export Subtitles...");
+    QString caption = tr("Extract Subtitles...");
     if (subtitles.size() <= 0) {
         QMessageBox::warning(this, caption, tr("No subtitles found"));
         return;
@@ -1254,7 +1339,7 @@ void AvformatProducerWidget::on_actionExtractSubtitles_triggered()
         for (int i = 0; i < nb_streams; i++) {
             QString key = QStringLiteral("meta.media.%1.codec.name").arg(i);
             QString codec(m_producer->get(key.toLatin1().constData()));
-            if (codec == "srt") {
+            if (codec == "srt" || codec == "mov_text" || codec == "ssa") {
                 subtitleCount++;
                 QString subText;
                 QString langKey = QStringLiteral("meta.attr.%1.stream.language.markup").arg(i);
@@ -1268,7 +1353,7 @@ void AvformatProducerWidget::on_actionExtractSubtitles_triggered()
                     QString path = pathTemplate.arg(subText);
                     if (Util::warnIfNotWritable(path, this, caption))
                         return;
-                    // Make an FFMpeg job
+                    // Make an FFmpeg job
                     QStringList ffmpegArgs;
                     QString streamSelect = QStringLiteral("0:s:%1").arg(subtitleCount - 1);
                     ffmpegArgs << "-loglevel"
@@ -1422,7 +1507,7 @@ void AvformatProducerWidget::on_actionReset_triggered()
     Mlt::Producer *p = newProducer(MLT.profile());
     ui->durationSpinBox->setValue(m_defaultDuration);
     ui->syncSlider->setValue(0);
-    Mlt::Controller::copyFilters(*m_producer, *p);
+    Mlt::Controller::copyFilters(*m_producer, *p, false, MLT.FILTER_INDEX_ALL);
     if (m_producer->get(kMultitrackItemProperty)) {
         emit producerChanged(p);
         delete p;
@@ -1531,6 +1616,91 @@ void AvformatProducerWidget::on_actionExportGPX_triggered()
     JOBS.add(new GoPro2GpxJob(resource, args));
 }
 
+void AvformatProducerWidget::on_lutButton_clicked()
+{
+    if (!m_producer)
+        return;
+
+    QString path = Settings.openPath();
+    const QString currentLut = QString::fromUtf8(m_producer->get("lut"));
+    if (!currentLut.isEmpty())
+        path = QFileInfo(currentLut).path();
+
+    QString filePath = QFileDialog::getOpenFileName(this,
+                                                    tr("Open LUT File"),
+                                                    path,
+                                                    tr("3D-LUT Files (*.3dl *.cube *.dat *.m3d);;"
+                                                       "AfterEffects (*.3dl);;"
+                                                       "Iridas (*.cube);;"
+                                                       "DaVinci (*.dat);;"
+                                                       "Pandora (*.m3d);;"
+                                                       "All Files (*)"),
+                                                    nullptr,
+                                                    Util::getFileDialogOptions());
+    if (!filePath.isEmpty() && filePath != currentLut) {
+        m_producer->set("lut", filePath.toUtf8().constData());
+        const QString fileName = QFileInfo(filePath).fileName();
+        ui->lutValueLabel->setText(fileName);
+        ui->lutValueLabel->setToolTip(QDir::toNativeSeparators(filePath));
+        ui->lutClearButton->setEnabled(true);
+        recreateProducer();
+    }
+}
+
+void AvformatProducerWidget::on_lutPasteButton_clicked()
+{
+    if (!m_producer)
+        return;
+
+    const QString clipboardText = qApp->clipboard()->text().trimmed();
+    const QString clipboardPath = QDir::fromNativeSeparators(clipboardText);
+    QFileInfo fileInfo(clipboardPath);
+
+    if (clipboardPath.isEmpty() || !fileInfo.exists() || !fileInfo.isFile()) {
+        QMessageBox::warning(this,
+                             qApp->applicationName(),
+                             tr("The clipboard does not contain a valid LUT file path:\n\n%1")
+                                 .arg(clipboardText));
+        return;
+    }
+
+    const QString normalizedPath = fileInfo.absoluteFilePath();
+    const QString currentLut = QString::fromUtf8(m_producer->get("lut"));
+    if (normalizedPath != currentLut) {
+        m_producer->set("lut", normalizedPath.toUtf8().constData());
+        recreateProducer();
+    }
+    const QString fileName = QFileInfo(normalizedPath).fileName();
+    ui->lutValueLabel->setText(fileName);
+    ui->lutValueLabel->setToolTip(QDir::toNativeSeparators(normalizedPath));
+    ui->lutClearButton->setEnabled(true);
+}
+
+void AvformatProducerWidget::on_lutCopyButton_clicked()
+{
+    if (!m_producer)
+        return;
+
+    const QString lutPath = QString::fromUtf8(m_producer->get("lut"));
+    if (!lutPath.isEmpty()) {
+        qApp->clipboard()->setText(QDir::toNativeSeparators(lutPath));
+    }
+}
+
+void AvformatProducerWidget::on_lutClearButton_clicked()
+{
+    if (!m_producer)
+        return;
+
+    if (!QString::fromUtf8(m_producer->get("lut")).isEmpty()) {
+        m_producer->Mlt::Properties::clear("lut");
+        ui->lutValueLabel->clear();
+        ui->lutValueLabel->setToolTip(QString());
+        ui->lutClearButton->setEnabled(false);
+        recreateProducer();
+    }
+}
+
 void AvformatProducerWidget::on_speedComboBox_textActivated(const QString &arg1)
 {
     if (arg1.isEmpty())
@@ -1575,4 +1745,109 @@ void AvformatProducerWidget::on_actionBitrateViewer_triggered()
 void AvformatProducerWidget::on_actionShowInFiles_triggered()
 {
     emit showInFiles(Util::GetFilenameFromProducer(producer()));
+}
+
+void AvformatProducerWidget::on_openWithButton_clicked()
+{
+    const auto filePath = Util::GetFilenameFromProducer(producer());
+    QMenu menu;
+    auto action = new QAction(tr("System Default"), this);
+    menu.addAction(action);
+    connect(action, &QAction::triggered, this, [=]() {
+        LOG_DEBUG() << filePath;
+#if defined(Q_OS_WIN)
+        const auto scheme = QLatin1String("file:///");
+#else
+        const auto scheme = QLatin1String("file://");
+#endif
+        if (Util::openUrl({scheme + filePath, QUrl::TolerantMode})) {
+            m_watcher.reset(new QFileSystemWatcher({filePath}));
+            connect(m_watcher.get(),
+                    &QFileSystemWatcher::fileChanged,
+                    this,
+                    &AvformatProducerWidget::on_reloadButton_clicked);
+        }
+    });
+
+    menu.addSeparator();
+    // custom options
+    auto programs = Settings.filesOpenOther(mediaType());
+    for (auto &program : programs) {
+        auto action = menu.addAction(QFileInfo(program).baseName(), this, [=]() {
+            LOG_DEBUG() << program << filePath;
+            if (Util::startDetached(program, {QDir::toNativeSeparators(filePath)})) {
+                m_watcher.reset(new QFileSystemWatcher({filePath}));
+                connect(m_watcher.get(),
+                        &QFileSystemWatcher::fileChanged,
+                        this,
+                        &AvformatProducerWidget::on_reloadButton_clicked);
+            }
+        });
+        action->setObjectName(program);
+        menu.addAction(action);
+    }
+    menu.addSeparator();
+
+    action = new QAction(tr("Other..."), this);
+    menu.addAction(action);
+    connect(action, &QAction::triggered, this, &AvformatProducerWidget::onOpenOtherAdd);
+
+    action = new QAction(tr("Remove..."), this);
+    menu.addAction(action);
+    connect(action, &QAction::triggered, this, &AvformatProducerWidget::onOpenOtherRemove);
+
+    menu.exec(ui->openWithButton->mapToGlobal(QPoint(0, 0)));
+}
+
+void AvformatProducerWidget::onOpenOtherAdd()
+{
+    LOG_DEBUG();
+    const auto filePath = Util::GetFilenameFromProducer(producer());
+    if (filePath.isEmpty())
+        return;
+
+    const auto program = Util::getExecutable(&MAIN);
+    if (!program.isEmpty()) {
+        LOG_DEBUG() << program << filePath;
+        if (Util::startDetached(program, {QDir::toNativeSeparators(filePath)})) {
+            Settings.setFilesOpenOther(mediaType(), program);
+            m_watcher.reset(new QFileSystemWatcher({filePath}));
+            connect(m_watcher.get(),
+                    &QFileSystemWatcher::fileChanged,
+                    this,
+                    &AvformatProducerWidget::on_reloadButton_clicked);
+        }
+    }
+}
+
+void AvformatProducerWidget::onOpenOtherRemove()
+{
+    const auto mt = mediaType();
+    auto ls = Settings.filesOpenOther(mt);
+    ls.sort(Qt::CaseInsensitive);
+    QStringList programs;
+    std::for_each(ls.begin(), ls.end(), [&](const QString &s) {
+        programs << QDir::toNativeSeparators(s);
+    });
+    ListSelectionDialog dialog(programs, this);
+    dialog.setWindowModality(QmlApplication::dialogModality());
+    dialog.setWindowTitle(tr("Remove From Open With"));
+    if (QDialog::Accepted == dialog.exec()) {
+        for (auto program : dialog.selection()) {
+            program = QDir::fromNativeSeparators(program);
+            Settings.removeFilesOpenOther(mt, program);
+        }
+    }
+}
+
+QString AvformatProducerWidget::mediaType()
+{
+    if (fps() > 0.0 && fps() != 90000.0)
+        return kVideoMediaType;
+    return kAudioMediaType;
+}
+
+void AvformatProducerWidget::on_reloadButton_clicked()
+{
+    recreateProducer();
 }

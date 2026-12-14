@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,9 +20,12 @@
 #include "Logger.h"
 #include "qmltypes/qmlapplication.h"
 
+#include <algorithm>
+
 #include <QApplication>
 #include <QAudioDevice>
 #include <QColor>
+#include <QColorDialog>
 #include <QDir>
 #include <QFile>
 #include <QLocale>
@@ -38,6 +41,24 @@ static QString appDataForSession;
 static const int kMaximumTrackHeight = 125;
 static const QString kRecentKey("recent");
 static const QString kProjectsKey("projects");
+static const char kPreviewHardwareDecoderKey[] = "player/previewHardwareDecoder";
+static const char kPreviewHardwareDecoderVulkanKey[] = "player/vulkanPreviewHardwareDecoder";
+static const char kEncodeHardwareDecoderKey[] = "encode/hardwareDecoder";
+static const char kEncodeHardwareDecoderVulkanKey[] = "encode/vulkanHardwareDecoder";
+
+namespace {
+struct ModeMap
+{
+    ShotcutSettings::ProcessingMode id;
+    const char *name;
+};
+static constexpr ModeMap kModeMap[] = {{ShotcutSettings::Native8Cpu, "Native8Cpu"},
+                                       {ShotcutSettings::Linear8Cpu, "Linear8Cpu"},
+                                       {ShotcutSettings::Native10Cpu, "Native10Cpu"},
+                                       {ShotcutSettings::Linear10Cpu, "Linear10Cpu"},
+                                       {ShotcutSettings::Linear10GpuCpu, "Linear10GpuCpu"},
+                                       {ShotcutSettings::LinearVulkan, "LinearVulkan"}};
+} // anonymous namespace
 
 ShotcutSettings &ShotcutSettings::singleton()
 {
@@ -52,9 +73,34 @@ ShotcutSettings &ShotcutSettings::singleton()
         } else {
             instance.reset(new ShotcutSettings(appDataForSession));
         }
+#if defined(Q_OS_WIN)
+        if (instance->settings.value("player/audioDriver").toString() == "winmm")
+            instance->setPlayerAudioDriver("wasapi");
+#endif
     }
     return *instance;
 }
+
+/*!
+    \qmltype Settings
+    \inqmlmodule org.shotcut.qml
+    \brief Persistent application settings, accessed via the \c settings context property.
+
+    \c settings is an uncreatable QML type — use the global \c settings identifier
+    available in every Shotcut QML view. Settings are backed by QSettings and persist
+    across sessions.
+
+    \code
+    if (settings.timelineSnap) { ... }
+    settings.timelineSnap = true
+    \endcode
+*/
+
+/*!
+    \qmlproperty Settings::TimelineScrolling Settings::timelineScrolling
+    \brief The timeline auto-scroll mode.
+    One of \c NoScrolling, \c CenterPlayhead, \c PageScrolling, or \c SmoothScrolling.
+*/
 
 ShotcutSettings::ShotcutSettings()
     : QObject()
@@ -112,7 +158,7 @@ void ShotcutSettings::log()
     LOG_INFO() << "language" << language();
     LOG_INFO() << "deinterlacer" << playerDeinterlacer();
     LOG_INFO() << "external monitor" << playerExternal();
-    LOG_INFO() << "GPU processing" << playerGPU();
+    LOG_INFO() << "GPU processing" << isMovit();
     LOG_INFO() << "interpolation" << playerInterpolation();
     LOG_INFO() << "video mode" << playerProfile();
     LOG_INFO() << "realtime" << playerRealtime();
@@ -149,6 +195,11 @@ void ShotcutSettings::setImageDuration(double d)
     settings.setValue("imageDuration", d);
 }
 
+/*!
+    \qmlproperty string Settings::openPath
+    \brief The last directory used for opening files.
+*/
+
 QString ShotcutSettings::openPath() const
 {
     return settings
@@ -161,6 +212,11 @@ void ShotcutSettings::setOpenPath(const QString &s)
     settings.setValue("openPath", s);
     emit savePathChanged();
 }
+
+/*!
+    \qmlproperty string Settings::savePath
+    \brief The last directory used for saving files.
+*/
 
 QString ShotcutSettings::savePath() const
 {
@@ -266,6 +322,11 @@ void ShotcutSettings::setTextUnderIcons(bool b)
     settings.setValue("textUnderIcons", b);
 }
 
+/*!
+    \qmlproperty bool Settings::smallIcons
+    \brief Whether the toolbar uses small icons.
+*/
+
 bool ShotcutSettings::smallIcons() const
 {
     return settings.value("smallIcons", false).toBool();
@@ -316,6 +377,21 @@ void ShotcutSettings::setWindowStateDefault(const QByteArray &a)
 {
     settings.setValue("windowStateDefault", a);
 }
+
+int ShotcutSettings::dockLayoutVersion() const
+{
+    return settings.value("dockLayoutVersion", 0).toInt();
+}
+
+void ShotcutSettings::setDockLayoutVersion(int v)
+{
+    settings.setValue("dockLayoutVersion", v);
+}
+
+/*!
+    \qmlproperty string Settings::viewMode
+    \brief The current view mode of the Playlist panel (e.g. \c "details", \c "icons").
+*/
 
 QString ShotcutSettings::viewMode() const
 {
@@ -493,6 +569,19 @@ void ShotcutSettings::setEncodeHardware(const QStringList &ls)
         settings.setValue("encode/hardware", ls);
 }
 
+bool ShotcutSettings::encodeHardwareDecoder() const
+{
+    const bool vulkan = isVulkan();
+    return settings
+        .value(vulkan ? kEncodeHardwareDecoderVulkanKey : kEncodeHardwareDecoderKey, vulkan)
+        .toBool();
+}
+
+void ShotcutSettings::setEncodeHardwareDecoder(bool b)
+{
+    settings.setValue(isVulkan() ? kEncodeHardwareDecoderVulkanKey : kEncodeHardwareDecoderKey, b);
+}
+
 bool ShotcutSettings::encodeAdvanced() const
 {
     return settings.value("encode/advanced", false).toBool();
@@ -513,6 +602,57 @@ void ShotcutSettings::setConvertAdvanced(bool b)
     settings.setValue("convertAdvanced", b);
 }
 
+ShotcutSettings::ProcessingMode ShotcutSettings::processingMode()
+{
+    if (settings.contains("processingMode")) {
+        auto result = (ShotcutSettings::ProcessingMode) settings.value("processingMode").toInt();
+        if (result == Linear8Cpu) {
+            // No longer supported but kept to prevent unexpected processing behavior going from
+            // beta to release
+            result = Native8Cpu;
+        }
+        return result;
+    } else if (settings.contains("player/gpu2")) {
+        // Legacy GPU Mode
+        if (settings.value("player/gpu2").toBool()) {
+            return ShotcutSettings::Linear10GpuCpu;
+        }
+    }
+    return ShotcutSettings::Native8Cpu;
+}
+
+void ShotcutSettings::setProcessingMode(ProcessingMode mode)
+{
+    settings.setValue("processingMode", mode);
+    emit playerGpuChanged();
+}
+
+QString ShotcutSettings::processingModeStr(ShotcutSettings::ProcessingMode mode)
+{
+    for (const auto &m : kModeMap) {
+        if (m.id == mode)
+            return QString::fromLatin1(m.name);
+    }
+    LOG_ERROR() << "Unknown processing mode" << mode;
+    return QStringLiteral("Native8Cpu");
+}
+
+ShotcutSettings::ProcessingMode ShotcutSettings::processingModeId(const QString &mode)
+{
+    for (const auto &m : kModeMap) {
+        if (mode == QLatin1String(m.name))
+            return m.id;
+    }
+    LOG_ERROR() << "Unknown processing mode" << mode;
+    return Native8Cpu;
+}
+
+bool ShotcutSettings::isHdrCompatibleProcessingMode()
+{
+    const auto mode = processingMode();
+    return mode == Native10Cpu || mode == Linear10GpuCpu || mode == LinearVulkan;
+}
+
 bool ShotcutSettings::showConvertClipDialog() const
 {
     return settings.value("showConvertClipDialog", true).toBool();
@@ -521,6 +661,16 @@ bool ShotcutSettings::showConvertClipDialog() const
 void ShotcutSettings::setShowConvertClipDialog(bool b)
 {
     settings.setValue("showConvertClipDialog", b);
+}
+
+bool ShotcutSettings::showHdrPlayerWarning() const
+{
+    return settings.value("showHdrPlayerWarning", true).toBool();
+}
+
+void ShotcutSettings::setShowHdrPlayerWarning(bool b)
+{
+    settings.setValue("showHdrPlayerWarning", b);
 }
 
 bool ShotcutSettings::encodeParallelProcessing() const
@@ -532,6 +682,11 @@ void ShotcutSettings::setEncodeParallelProcessing(bool b)
 {
     settings.setValue("encode/parallelProcessing", b);
 }
+
+/*!
+    \qmlproperty int Settings::playerAudioChannels
+    \brief The number of audio channels used by the player (e.g. 2 or 6).
+*/
 
 int ShotcutSettings::playerAudioChannels() const
 {
@@ -570,12 +725,6 @@ void ShotcutSettings::setPlayerExternal(const QString &s)
     settings.setValue("player/external", s);
 }
 
-void ShotcutSettings::setPlayerGPU(bool b)
-{
-    settings.setValue("player/gpu2", b);
-    emit playerGpuChanged();
-}
-
 bool ShotcutSettings::playerJACK() const
 {
     return settings.value("player/jack", false).toBool();
@@ -591,9 +740,34 @@ void ShotcutSettings::setPlayerInterpolation(const QString &s)
     settings.setValue("player/interpolation", s);
 }
 
-bool ShotcutSettings::playerGPU() const
+/*!
+    \qmlproperty bool Settings::isMovit
+    \brief Whether Movit GPU processing is enabled for the video player.
+*/
+
+bool ShotcutSettings::isMovit() const
 {
-    return settings.value("player/gpu2", false).toBool();
+    // This is the legacy function for the old GPU mode.
+    if (settings.contains("processingMode")) {
+        ProcessingMode mode = (ProcessingMode) settings.value("processingMode").toInt();
+        return mode == Linear10GpuCpu;
+    } else if (settings.contains("player/gpu2")) {
+        // Legacy GPU Mode
+        return settings.value("player/gpu2").toBool();
+    }
+    return false;
+}
+
+/*!
+    \qmlproperty bool Settings::isVulkan
+    \brief Whether Vulkan GPU processing is enabled for the video player.
+*/
+
+bool ShotcutSettings::isVulkan() const
+{
+    if (!settings.contains("processingMode"))
+        return false;
+    return (ProcessingMode) settings.value("processingMode").toInt() == LinearVulkan;
 }
 
 bool ShotcutSettings::playerWarnGPU() const
@@ -606,14 +780,54 @@ void ShotcutSettings::setPlayerJACK(bool b)
     settings.setValue("player/jack", b);
 }
 
-int ShotcutSettings::playerDecklinkGamma() const
+int ShotcutSettings::playerDecklinkHdrMaxCll() const
 {
-    return settings.value("player/decklinkGamma", 0).toInt();
+    return settings.value("player/decklinkHdrMaxCll", 1000).toInt();
 }
 
-void ShotcutSettings::setPlayerDecklinkGamma(int i)
+void ShotcutSettings::setPlayerDecklinkHdrMaxCll(int nits)
 {
-    settings.setValue("player/decklinkGamma", i);
+    settings.setValue("player/decklinkHdrMaxCll", nits);
+}
+
+int ShotcutSettings::playerDecklinkHdrMaxFall() const
+{
+    return settings.value("player/decklinkHdrMaxFall", 400).toInt();
+}
+
+void ShotcutSettings::setPlayerDecklinkHdrMaxFall(int nits)
+{
+    settings.setValue("player/decklinkHdrMaxFall", nits);
+}
+
+int ShotcutSettings::playerDecklinkHdrMasterPreset() const
+{
+    return settings.value("player/decklinkHdrMasterPreset", 0).toInt();
+}
+
+void ShotcutSettings::setPlayerDecklinkHdrMasterPreset(int preset)
+{
+    settings.setValue("player/decklinkHdrMasterPreset", preset);
+}
+
+int ShotcutSettings::playerDecklinkHdrMaxLuminance() const
+{
+    return settings.value("player/decklinkHdrMaxLuminance", 1000).toInt();
+}
+
+void ShotcutSettings::setPlayerDecklinkHdrMaxLuminance(int nits)
+{
+    settings.setValue("player/decklinkHdrMaxLuminance", nits);
+}
+
+double ShotcutSettings::playerDecklinkHdrMinLuminance() const
+{
+    return settings.value("player/decklinkHdrMinLuminance", 0.01).toDouble();
+}
+
+void ShotcutSettings::setPlayerDecklinkHdrMinLuminance(double nits)
+{
+    settings.setValue("player/decklinkHdrMinLuminance", nits);
 }
 
 int ShotcutSettings::playerKeyerMode() const
@@ -676,14 +890,14 @@ void ShotcutSettings::setPlayerScrubAudio(bool b)
     settings.setValue("player/scrubAudio", b);
 }
 
-int ShotcutSettings::playerVolume() const
+double ShotcutSettings::playerVolume() const
 {
-    return settings.value("player/volume", 88).toInt();
+    return settings.value("player/volume", 88).toDouble();
 }
 
-void ShotcutSettings::setPlayerVolume(int i)
+void ShotcutSettings::setPlayerVolume(double volume)
 {
-    settings.setValue("player/volume", i);
+    settings.setValue("player/volume", volume);
 }
 
 float ShotcutSettings::playerZoom() const
@@ -704,6 +918,24 @@ int ShotcutSettings::playerPreviewScale() const
 void ShotcutSettings::setPlayerPreviewScale(int i)
 {
     settings.setValue("player/previewScale", i);
+}
+
+bool ShotcutSettings::playerPreviewHardwareDecoder() const
+{
+    return settings
+        .value(isVulkan() ? kPreviewHardwareDecoderVulkanKey : kPreviewHardwareDecoderKey, true)
+        .toBool();
+}
+
+bool ShotcutSettings::playerPreviewHardwareDecoderIsSet() const
+{
+    return settings.contains(isVulkan() ? kPreviewHardwareDecoderVulkanKey
+                                        : kPreviewHardwareDecoderKey);
+}
+
+void ShotcutSettings::setPlayerPreviewHardwareDecoder(bool b)
+{
+    settings.setValue(isVulkan() ? kPreviewHardwareDecoderVulkanKey : kPreviewHardwareDecoderKey, b);
 }
 
 int ShotcutSettings::playerVideoDelayMs() const
@@ -729,7 +961,7 @@ void ShotcutSettings::setPlayerJumpSeconds(double i)
 QString ShotcutSettings::playerAudioDriver() const
 {
 #if defined(Q_OS_WIN)
-    auto s = playerAudioChannels() > 2 ? "directsound" : "winmm";
+    auto s = playerAudioChannels() > 2 ? "directsound" : "wasapi";
 #else
     auto s = "pulseaudio";
 #endif
@@ -754,6 +986,85 @@ void ShotcutSettings::setPlayerPauseAfterSeek(bool b)
 {
     settings.setValue("player/pauseAfterSeek", b);
 }
+
+bool ShotcutSettings::playerOldVideoOutput() const
+{
+    // The old widget is OpenGL, Direct3D, or Metal. LinearVulkan always uses
+    // the new output. The saved choice comes back when that mode is left.
+    if (isVulkan())
+        return false;
+    return settings.value("player/oldVideoOutput", false).toBool();
+}
+
+void ShotcutSettings::setPlayerOldVideoOutput(bool b)
+{
+    settings.setValue("player/oldVideoOutput", b);
+}
+
+bool ShotcutSettings::playerHdrPreview() const
+{
+    return settings.value("player/hdrPreview", false).toBool();
+}
+
+void ShotcutSettings::setPlayerHdrPreview(bool b)
+{
+    settings.setValue("player/hdrPreview", b);
+}
+
+QRect ShotcutSettings::playerHdrPreviewGeometry() const
+{
+    return settings.value("player/hdrPreviewGeometry").toRect();
+}
+
+void ShotcutSettings::setPlayerHdrPreviewGeometry(const QRect &r)
+{
+    settings.setValue("player/hdrPreviewGeometry", r);
+}
+
+bool ShotcutSettings::playerHdrPreviewFullScreen() const
+{
+    return settings.value("player/hdrPreviewFullScreen", false).toBool();
+}
+
+void ShotcutSettings::setPlayerHdrPreviewFullScreen(bool b)
+{
+    settings.setValue("player/hdrPreviewFullScreen", b);
+}
+
+int ShotcutSettings::playerHdrDisplayPeakNits() const
+{
+    return settings.value("player/hdrDisplayPeakNits", 0).toInt();
+}
+
+void ShotcutSettings::setPlayerHdrDisplayPeakNits(int nits)
+{
+    settings.setValue("player/hdrDisplayPeakNits", nits);
+}
+
+int ShotcutSettings::playerHdrContentPeakNits() const
+{
+    return settings.value("player/hdrContentPeakNits", 0).toInt();
+}
+
+void ShotcutSettings::setPlayerHdrContentPeakNits(int nits)
+{
+    settings.setValue("player/hdrContentPeakNits", nits);
+}
+
+bool ShotcutSettings::playerHdrToneMapping() const
+{
+    return settings.value("player/hdrToneMapping", true).toBool();
+}
+
+void ShotcutSettings::setPlayerHdrToneMapping(bool b)
+{
+    settings.setValue("player/hdrToneMapping", b);
+}
+
+/*!
+    \qmlproperty string Settings::playlistThumbnails
+    \brief The thumbnail display mode for the Playlist panel.
+*/
 
 QString ShotcutSettings::playlistThumbnails() const
 {
@@ -786,6 +1097,11 @@ void ShotcutSettings::setPlaylistShowColumn(const QString &column, bool b)
     settings.setValue("playlist/columns/" + column, b);
 }
 
+/*!
+    \qmlproperty bool Settings::timelineDragScrub
+    \brief Whether scrubbing occurs while dragging clips on the timeline.
+*/
+
 bool ShotcutSettings::timelineDragScrub() const
 {
     return settings.value("timeline/dragScrub", false).toBool();
@@ -796,6 +1112,11 @@ void ShotcutSettings::setTimelineDragScrub(bool b)
     settings.setValue("timeline/dragScrub", b);
     emit timelineDragScrubChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::timelineShowWaveforms
+    \brief Whether audio waveforms are shown on timeline clips.
+*/
 
 bool ShotcutSettings::timelineShowWaveforms() const
 {
@@ -808,6 +1129,11 @@ void ShotcutSettings::setTimelineShowWaveforms(bool b)
     emit timelineShowWaveformsChanged();
 }
 
+/*!
+    \qmlproperty bool Settings::timelineShowThumbnails
+    \brief Whether video thumbnails are shown on timeline clips.
+*/
+
 bool ShotcutSettings::timelineShowThumbnails() const
 {
     return settings.value("timeline/thumbnails", true).toBool();
@@ -818,6 +1144,43 @@ void ShotcutSettings::setTimelineShowThumbnails(bool b)
     settings.setValue("timeline/thumbnails", b);
     emit timelineShowThumbnailsChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::timelineRoundedCorners
+    \brief Whether timeline clips are drawn with rounded corners.
+*/
+
+bool ShotcutSettings::timelineRoundedCorners() const
+{
+    return settings.value("timeline/roundedCorners", true).toBool();
+}
+
+void ShotcutSettings::setTimelineRoundedCorners(bool b)
+{
+    settings.setValue("timeline/roundedCorners", b);
+    emit timelineRoundedCornersChanged();
+}
+
+/*!
+    \qmlproperty bool Settings::timelineSyncZoomKeyframes
+    \brief Whether Timeline and Keyframes use the same horizontal zoom. Defaults to off.
+*/
+
+bool ShotcutSettings::timelineSyncZoomKeyframes() const
+{
+    return settings.value("timeline/syncZoomKeyframes", false).toBool();
+}
+
+void ShotcutSettings::setTimelineSyncZoomKeyframes(bool b)
+{
+    settings.setValue("timeline/syncZoomKeyframes", b);
+    emit timelineSyncZoomKeyframesChanged();
+}
+
+/*!
+    \qmlproperty bool Settings::timelineRipple
+    \brief Whether ripple editing is enabled on the timeline.
+*/
 
 bool ShotcutSettings::timelineRipple() const
 {
@@ -830,6 +1193,11 @@ void ShotcutSettings::setTimelineRipple(bool b)
     emit timelineRippleChanged();
 }
 
+/*!
+    \qmlproperty bool Settings::timelineRippleAllTracks
+    \brief Whether ripple editing affects all tracks simultaneously.
+*/
+
 bool ShotcutSettings::timelineRippleAllTracks() const
 {
     return settings.value("timeline/rippleAllTracks", false).toBool();
@@ -841,6 +1209,11 @@ void ShotcutSettings::setTimelineRippleAllTracks(bool b)
     emit timelineRippleAllTracksChanged();
 }
 
+/*!
+    \qmlproperty bool Settings::timelineRippleMarkers
+    \brief Whether markers are moved along with ripple edits.
+*/
+
 bool ShotcutSettings::timelineRippleMarkers() const
 {
     return settings.value("timeline/rippleMarkers", false).toBool();
@@ -851,6 +1224,11 @@ void ShotcutSettings::setTimelineRippleMarkers(bool b)
     settings.setValue("timeline/rippleMarkers", b);
     emit timelineRippleMarkersChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::timelineSnap
+    \brief Whether clip snapping is enabled on the timeline.
+*/
 
 bool ShotcutSettings::timelineSnap() const
 {
@@ -873,6 +1251,11 @@ void ShotcutSettings::setTimelineTrackHeight(int n)
     settings.setValue("timeline/trackHeight", qMin(n, kMaximumTrackHeight));
 }
 
+/*!
+    \qmlproperty bool Settings::timelineScrollZoom
+    \brief Whether the scroll wheel zooms the timeline (instead of scrolling).
+*/
+
 bool ShotcutSettings::timelineScrollZoom() const
 {
     return settings.value("timeline/scrollZoom", true).toBool();
@@ -883,6 +1266,11 @@ void ShotcutSettings::setTimelineScrollZoom(bool b)
     settings.setValue("timeline/scrollZoom", b);
     emit timelineScrollZoomChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::timelineFramebufferWaveform
+    \brief Whether waveforms are rendered using a framebuffer (GPU) path.
+*/
 
 bool ShotcutSettings::timelineFramebufferWaveform() const
 {
@@ -953,6 +1341,11 @@ void ShotcutSettings::setTimelineAutoAddTracks(bool b)
     }
 }
 
+/*!
+    \qmlproperty bool Settings::timelineRectangleSelect
+    \brief Whether rectangle (rubber-band) selection is enabled on the timeline.
+*/
+
 bool ShotcutSettings::timelineRectangleSelect() const
 {
     return settings.value("timeline/rectangleSelect", true).toBool();
@@ -963,6 +1356,11 @@ void ShotcutSettings::setTimelineRectangleSelect(bool b)
     settings.setValue("timeline/rectangleSelect", b);
     emit timelineRectangleSelectChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::timelineAdjustGain
+    \brief Whether dragging the gain handle on audio clips adjusts volume inline.
+*/
 
 bool ShotcutSettings::timelineAdjustGain() const
 {
@@ -975,14 +1373,48 @@ void ShotcutSettings::setTimelineAdjustGain(bool b)
     emit timelineAdjustGainChanged();
 }
 
+/*!
+    \qmlproperty bool Settings::timelineAllowTransitions
+    \brief Whether overlapping clips on the timeline automatically create transitions.
+*/
+
+bool ShotcutSettings::timelineAllowTransitions() const
+{
+    return settings.value("timeline/allowTransitions", true).toBool();
+}
+
+void ShotcutSettings::setTimelineAllowTransitions(bool b)
+{
+    if (b != timelineAllowTransitions()) {
+        settings.setValue("timeline/allowTransitions", b);
+        emit timelineAllowTransitionsChanged();
+    }
+}
+
 QString ShotcutSettings::filterFavorite(const QString &filterName)
 {
     return settings.value("filter/favorite/" + filterName, "").toString();
 }
+
 void ShotcutSettings::setFilterFavorite(const QString &filterName, const QString &value)
 {
     settings.setValue("filter/favorite/" + filterName, value);
 }
+
+QStringList ShotcutSettings::addOnFilterServices() const
+{
+    return settings.value("filter/addOnServices").toStringList();
+}
+
+void ShotcutSettings::setAddOnFilterServices(const QStringList &services)
+{
+    settings.setValue("filter/addOnServices", services);
+}
+
+/*!
+    \qmlproperty real Settings::audioInDuration
+    \brief The default duration in seconds for audio fade-in transitions.
+*/
 
 double ShotcutSettings::audioInDuration() const
 {
@@ -995,6 +1427,11 @@ void ShotcutSettings::setAudioInDuration(double d)
     emit audioInDurationChanged();
 }
 
+/*!
+    \qmlproperty real Settings::audioOutDuration
+    \brief The default duration in seconds for audio fade-out transitions.
+*/
+
 double ShotcutSettings::audioOutDuration() const
 {
     return settings.value("filter/audioOutDuration", 1.0).toDouble();
@@ -1005,6 +1442,11 @@ void ShotcutSettings::setAudioOutDuration(double d)
     settings.setValue("filter/audioOutDuration", d);
     emit audioOutDurationChanged();
 }
+
+/*!
+    \qmlproperty real Settings::videoInDuration
+    \brief The default duration in seconds for video fade-in transitions.
+*/
 
 double ShotcutSettings::videoInDuration() const
 {
@@ -1017,6 +1459,11 @@ void ShotcutSettings::setVideoInDuration(double d)
     emit videoInDurationChanged();
 }
 
+/*!
+    \qmlproperty real Settings::videoOutDuration
+    \brief The default duration in seconds for video fade-out transitions.
+*/
+
 double ShotcutSettings::videoOutDuration() const
 {
     return settings.value("filter/videoOutDuration", 1.0).toDouble();
@@ -1027,6 +1474,11 @@ void ShotcutSettings::setVideoOutDuration(double d)
     settings.setValue("filter/videoOutDuration", d);
     emit videoOutDurationChanged();
 }
+
+/*!
+    \qmlproperty int Settings::audioInCurve
+    \brief The curve type for audio fade-in (0 = linear, higher = more exponential).
+*/
 
 int ShotcutSettings::audioInCurve() const
 {
@@ -1039,6 +1491,11 @@ void ShotcutSettings::setAudioInCurve(int c)
     emit audioInCurveChanged();
 }
 
+/*!
+    \qmlproperty int Settings::audioOutCurve
+    \brief The curve type for audio fade-out (0 = linear, higher = more exponential).
+*/
+
 int ShotcutSettings::audioOutCurve() const
 {
     return settings.value("filter/audioOutCurve", mlt_keyframe_linear).toInt();
@@ -1049,6 +1506,11 @@ void ShotcutSettings::setAudioOutCurve(int c)
     settings.setValue("filter/audioOutCurve", c);
     emit audioOutCurveChanged();
 }
+
+/*!
+    \qmlproperty bool Settings::askOutputFilter
+    \brief Whether Shotcut should prompt before applying a filter to the output node.
+*/
 
 bool ShotcutSettings::askOutputFilter() const
 {
@@ -1121,6 +1583,40 @@ void ShotcutSettings::setDrawMethod(int i)
     settings.setValue("opengl", i);
 }
 
+uint ShotcutSettings::gpuAdapterVendorId() const
+{
+    // PCI vendor id of the selected GPU (0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel).
+    // 0 means Automatic / system default. The vendor+device pair is the stable identity
+    // of the chosen GPU; the live DXGI adapter index is resolved from it at startup.
+    return settings.value("player/gpuAdapterVendorId", 0).toUInt();
+}
+
+void ShotcutSettings::setGpuAdapterVendorId(uint id)
+{
+    settings.setValue("player/gpuAdapterVendorId", id);
+}
+
+uint ShotcutSettings::gpuAdapterDeviceId() const
+{
+    // PCI device id of the selected GPU; pairs with the vendor id to identify it.
+    return settings.value("player/gpuAdapterDeviceId", 0).toUInt();
+}
+
+void ShotcutSettings::setGpuAdapterDeviceId(uint id)
+{
+    settings.setValue("player/gpuAdapterDeviceId", id);
+}
+
+bool ShotcutSettings::safeMode() const
+{
+    return settings.value("safeMode", true).toBool();
+}
+
+void ShotcutSettings::setSafeMode(bool value)
+{
+    settings.setValue("safeMode", value);
+}
+
 bool ShotcutSettings::noUpgrade() const
 {
     return settings.value("noupgrade", false).toBool();
@@ -1165,6 +1661,11 @@ void ShotcutSettings::sync()
 {
     settings.sync();
 }
+
+/*!
+    \qmlproperty string Settings::appDataLocation
+    \brief The path to the application data directory (read-only).
+*/
 
 QString ShotcutSettings::appDataLocation() const
 {
@@ -1326,6 +1827,11 @@ void ShotcutSettings::setGlaxnimatePath(const QString &path)
     settings.setValue("glaxnimatePath", path);
 }
 
+void ShotcutSettings::resetGlaxnimatePath()
+{
+    settings.remove("glaxnimatePath");
+}
+
 bool ShotcutSettings::exportRangeMarkers() const
 {
     return settings.value("exportRangeMarkers", true).toBool();
@@ -1482,6 +1988,11 @@ void ShotcutSettings::setSlideshowTransitionSoftness(int transitionSoftness)
     settings.setValue("slideshow/transitionSoftness", transitionSoftness);
 }
 
+/*!
+    \qmlproperty bool Settings::keyframesDragScrub
+    \brief Whether scrubbing occurs while dragging keyframes.
+*/
+
 bool ShotcutSettings::keyframesDragScrub() const
 {
     return settings.value("keyframes/dragScrub", false).toBool();
@@ -1523,6 +2034,66 @@ bool ShotcutSettings::subtitlesShowPrevNext() const
     return settings.value("subtitles/showPrevNext", true).toBool();
 }
 
+QString ShotcutSettings::speechLanguage() const
+{
+    return settings.value("speech/language", QStringLiteral("a")).toString();
+}
+
+void ShotcutSettings::setSpeechLanguage(const QString &code)
+{
+    settings.setValue("speech/language", code);
+}
+
+QString ShotcutSettings::speechVoice() const
+{
+    return settings.value("speech/voice", QString()).toString();
+}
+
+void ShotcutSettings::setSpeechVoice(const QString &voiceId)
+{
+    settings.setValue("speech/voice", voiceId);
+}
+
+double ShotcutSettings::speechSpeed() const
+{
+    return settings.value("speech/speed", 1.0).toDouble();
+}
+
+void ShotcutSettings::setSpeechSpeed(double speed)
+{
+    settings.setValue("speech/speed", speed);
+}
+
+void ShotcutSettings::saveCustomColors()
+{
+    // QColorDialog supports up to 48 custom colors (16 in older versions)
+    QStringList colorList;
+    for (int i = 0; i < QColorDialog::customCount(); ++i) {
+        QColor color = QColorDialog::customColor(i);
+        if (color.isValid()) {
+            colorList.append(color.name(QColor::HexArgb));
+        } else {
+            colorList.append(QString());
+        }
+    }
+    settings.setValue("colorDialog/customColors", colorList);
+}
+
+void ShotcutSettings::restoreCustomColors()
+{
+    QStringList colorList = settings.value("colorDialog/customColors").toStringList();
+    for (int i = 0; i < colorList.size() && i < QColorDialog::customCount(); ++i) {
+        const QString &colorName = colorList.at(i);
+        if (!colorName.isEmpty()) {
+            QColor color(colorName);
+            if (color.isValid()) {
+                // Use rgba() to preserve alpha channel
+                QColorDialog::setCustomColor(i, color.rgba());
+            }
+        }
+    }
+}
+
 void ShotcutSettings::setWhisperExe(const QString &path)
 {
     settings.setValue("subtitles/whisperExe", path);
@@ -1551,6 +2122,16 @@ QString ShotcutSettings::whisperModel()
     return settings.value("subtitles/whisperModel", "").toString();
 }
 
+void ShotcutSettings::setWhisperUseGpu(bool b)
+{
+    settings.setValue("subtitles/whisperUseGpu", b);
+}
+
+bool ShotcutSettings::whisperUseGpu() const
+{
+    return settings.value("subtitles/whisperUseGpu", true).toBool();
+}
+
 void ShotcutSettings::setNotesZoom(int zoom)
 {
     settings.setValue("notes/zoom", zoom);
@@ -1559,6 +2140,66 @@ void ShotcutSettings::setNotesZoom(int zoom)
 int ShotcutSettings::notesZoom() const
 {
     return settings.value("notes/zoom", 0).toInt();
+}
+
+QString ShotcutSettings::coproducerProvider() const
+{
+    return settings.value("coproducer/provider", "openai").toString();
+}
+
+void ShotcutSettings::setCoproducerProvider(const QString &provider)
+{
+    settings.setValue("coproducer/provider", provider);
+}
+
+QString ShotcutSettings::coproducerBaseUrl() const
+{
+    return settings.value("coproducer/baseUrl", "https://api.openai.com/v1").toString();
+}
+
+void ShotcutSettings::setCoproducerBaseUrl(const QString &url)
+{
+    settings.setValue("coproducer/baseUrl", url);
+}
+
+QString ShotcutSettings::coproducerModel() const
+{
+    return settings.value("coproducer/model", "").toString();
+}
+
+void ShotcutSettings::setCoproducerModel(const QString &model)
+{
+    settings.setValue("coproducer/model", model);
+}
+
+QString ShotcutSettings::coproducerModelPath() const
+{
+    return settings.value("coproducer/modelPath").toString();
+}
+
+void ShotcutSettings::setCoproducerModelPath(const QString &path)
+{
+    settings.setValue("coproducer/modelPath", path);
+}
+
+QString ShotcutSettings::coproducerApiKey() const
+{
+    return settings.value("coproducer/apiKey").toString();
+}
+
+void ShotcutSettings::setCoproducerApiKey(const QString &key)
+{
+    settings.setValue("coproducer/apiKey", key);
+}
+
+QString ShotcutSettings::coproducerMode() const
+{
+    return settings.value("coproducer/mode", "chat").toString();
+}
+
+void ShotcutSettings::setCoproducerMode(const QString &mode)
+{
+    settings.setValue("coproducer/mode", mode);
 }
 
 void ShotcutSettings::reset()
@@ -1588,13 +2229,93 @@ void ShotcutSettings::setBackupPeriod(int minutes)
     settings.setValue("backupPeriod", minutes);
 }
 
+QDateTime ShotcutSettings::lastBackupDateTime(const QString &filePath) const
+{
+    return settings.value("lastBackupDateTimeMap").toMap().value(filePath).toDateTime();
+}
+
+void ShotcutSettings::setLastBackupDateTime(const QString &filePath, const QDateTime &dt)
+{
+    static const int kMaxBackupEntries = 100;
+    auto map = settings.value("lastBackupDateTimeMap").toMap();
+    if (dt.isValid())
+        map[filePath] = dt;
+    else
+        map.remove(filePath);
+    // Prune entries for files that no longer exist.
+    for (const auto &path : map.keys())
+        if (!QFile::exists(path))
+            map.remove(path);
+    // If still over the limit, remove the oldest entries.
+    while (map.size() > kMaxBackupEntries) {
+        map.erase(std::min_element(map.begin(), map.end(), [](const QVariant &a, const QVariant &b) {
+            return a.toDateTime() < b.toDateTime();
+        }));
+    }
+    settings.setValue("lastBackupDateTimeMap", map);
+}
+
 mlt_time_format ShotcutSettings::timeFormat() const
 {
-    return (mlt_time_format) settings.value("timeFormat", mlt_time_smpte_df).toInt();
+    return (mlt_time_format) settings.value("timeFormat", mlt_time_clock).toInt();
 }
 
 void ShotcutSettings::setTimeFormat(int format)
 {
     settings.setValue("timeFormat", format);
     emit timeFormatChanged();
+}
+
+bool ShotcutSettings::askFlatpakWrappers()
+{
+    return settings.value("flatpakWrappers", true).toBool();
+}
+
+void ShotcutSettings::setAskFlatpakWrappers(bool b)
+{
+    settings.setValue("flatpakWrappers", b);
+}
+
+QString ShotcutSettings::dockerPath() const
+{
+#if defined(Q_OS_MAC)
+    return settings.value("dockerPath", "/usr/local/bin/docker").toString();
+#elif defined(Q_OS_WIN)
+    return settings.value("dockerPath", "C:/Program Files/Docker/Docker/resources/bin/docker.exe")
+        .toString();
+#else
+    return settings.value("dockerPath", "docker").toString();
+#endif
+}
+
+void ShotcutSettings::setDockerPath(const QString &path)
+{
+    settings.setValue("dockerPath", path);
+}
+
+QString ShotcutSettings::chromiumPath() const
+{
+#if defined(Q_OS_MAC)
+    return settings.value("chromiumPath", "/Applications/Google Chrome.app").toString();
+#elif defined(Q_OS_WIN)
+    return settings.value("chromiumPath", "C:/Program Files/Google/Chrome/Application/chrome.exe")
+        .toString();
+#else
+    return settings.value("chromiumPath", "/usr/bin/chromium-browser").toString();
+#endif
+}
+
+void ShotcutSettings::setChromiumPath(const QString &path)
+{
+    settings.setValue("chromiumPath", path);
+}
+
+QString ShotcutSettings::screenRecorderPath() const
+{
+    return settings.value("screenRecorderPath", "obs").toString();
+}
+
+void ShotcutSettings::setScreenRecorderPath(const QString &path)
+{
+    settings.setValue("screenRecorderPath", path);
 }

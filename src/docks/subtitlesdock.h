@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Meltytech, LLC
+ * Copyright (c) 2024-2025 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -26,8 +26,10 @@ class SubtitlesSelectionModel;
 class QComboBox;
 class QItemSelection;
 class QLabel;
+class QLineEdit;
 class QTextEdit;
 class QTreeView;
+class SpeechDialog;
 
 class SubtitlesDock : public QDockWidget
 {
@@ -85,7 +87,10 @@ private:
     void burnInOnTimeline();
     void generateTextOnTimeline();
     void speechToText();
+    void splitSubtitles();
+    void textToSpeech();
     bool findWhisperExe();
+    void seekToText(QString text, int step);
 
     SubtitlesModel *m_model;
     SubtitlesSelectionModel *m_selectionModel;
@@ -98,8 +103,10 @@ private:
     QLabel *m_prevLabel;
     QLabel *m_textLabel;
     QLabel *m_nextLabel;
+    QLineEdit *m_searchField;
     int m_pos;
     bool m_textEditInProgress;
+    std::unique_ptr<SpeechDialog> m_speechDialog;
 };
 
 #endif // SUBTITLESDOCK_H

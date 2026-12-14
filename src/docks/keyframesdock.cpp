@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2025 Meltytech, LLC
+ * Copyright (c) 2016-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -44,6 +44,65 @@
 static QmlMetadata m_emptyQmlMetadata;
 static QmlFilter m_emptyQmlFilter;
 
+/*!
+    \qmltype KeyframesDock
+    \inqmlmodule org.shotcut.qml
+    \brief The Keyframes panel controller, available as the \c keyframes context property.
+
+    \c keyframes is injected into the Keyframes QML view and exposes navigation
+    methods and the time-scale zoom state.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::changed()
+    \brief Emitted when a filter parameter value changes from within the Keyframes panel.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::newFilter()
+    \brief Emitted when the filter itself (not just a parameter) has been changed.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::timeScaleChanged()
+    \brief Emitted when \l timeScale changes.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::seekPreviousSimple()
+    \brief Emitted to request seeking to the previous simple-keyframe boundary.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::seekNextSimple()
+    \brief Emitted to request seeking to the next simple-keyframe boundary.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::zoomIn()
+    \brief Emitted to request zooming in on the keyframes ruler.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::zoomOut()
+    \brief Emitted to request zooming out on the keyframes ruler.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::zoomToFit()
+    \brief Emitted to request resetting zoom to show all keyframes.
+*/
+
+/*!
+    \qmlsignal KeyframesDock::dockClicked()
+    \brief Emitted when the user clicks inside the Keyframes dock area.
+*/
+
+/*!
+    \qmlproperty real KeyframesDock::timeScale
+    \brief The horizontal zoom factor of the Keyframes ruler. Settable.
+*/
+
 KeyframesDock::KeyframesDock(QmlProducer *qmlProducer, QWidget *parent)
     : QDockWidget(tr("Keyframes"), parent)
     , m_qview(QmlUtilities::sharedEngine(), this)
@@ -53,9 +112,9 @@ KeyframesDock::KeyframesDock(QmlProducer *qmlProducer, QWidget *parent)
     setObjectName("KeyframesDock");
     QIcon icon = QIcon::fromTheme("chronometer",
                                   QIcon(":/icons/oxygen/32x32/actions/chronometer.png"));
-    setWindowIcon(icon);
-    toggleViewAction()->setIcon(windowIcon());
+    toggleViewAction()->setIcon(icon);
     setMinimumSize(200, 50);
+    setWhatsThis("https://forum.shotcut.org/t/about-keyframes/12957/1");
 
     setupActions();
 
@@ -134,6 +193,7 @@ KeyframesDock::KeyframesDock(QmlProducer *qmlProducer, QWidget *parent)
     keyEaseInOutMenu->addAction(Actions["keyframesTypeEaseInOutBounAction"]);
     m_keyTypeNextMenu->addMenu(keyEaseInOutMenu);
     m_keyMenu->addMenu(m_keyTypeNextMenu);
+    m_keyMenu->addAction(Actions["keyframesMatchFirstAction"]);
     m_keyMenu->addAction(Actions["keyframesRemoveAction"]);
     Actions.loadFromMenu(m_keyMenu);
 
@@ -178,7 +238,9 @@ KeyframesDock::KeyframesDock(QmlProducer *qmlProducer, QWidget *parent)
     });
     connect(this, &KeyframesDock::timeScaleChanged, zoomSlider, [=]() {
         double value = round(pow(m_timeScale - 0.01, 1.0 / 3.0) * 100.0);
+        zoomSlider->blockSignals(true);
         zoomSlider->setValue(value);
+        zoomSlider->blockSignals(false);
     });
     toolbar->addWidget(zoomSlider);
     toolbar->addAction(Actions["keyframesZoomInAction"]);
@@ -221,6 +283,7 @@ void KeyframesDock::setupActions()
 
     action = new QAction(tr("Set Filter Start"), this);
     action->setShortcut(QKeySequence(Qt::Key_BracketLeft));
+    action->setWhatsThis("https://forum.shotcut.org/t/trimming-filters/13212/1");
     icon = QIcon::fromTheme("keyframes-filter-in",
                             QIcon(":/icons/oxygen/32x32/actions/keyframes-filter-in.png"));
     action->setIcon(icon);
@@ -240,6 +303,7 @@ void KeyframesDock::setupActions()
 
     action = new QAction(tr("Set Filter End"), this);
     action->setShortcut(QKeySequence(Qt::Key_BracketRight));
+    action->setWhatsThis("https://forum.shotcut.org/t/trimming-filters/13212/1");
     icon = QIcon::fromTheme("keyframes-filter-out",
                             QIcon(":/icons/oxygen/32x32/actions/keyframes-filter-out.png"));
     action->setIcon(icon);
@@ -259,6 +323,7 @@ void KeyframesDock::setupActions()
 
     action = new QAction(tr("Set First Simple Keyframe"), this);
     action->setShortcut(QKeySequence(Qt::Key_BraceLeft));
+    action->setWhatsThis("https://forum.shotcut.org/t/simple-keyframes/43639/1");
     icon = QIcon::fromTheme("keyframes-simple-in",
                             QIcon(":/icons/oxygen/32x32/actions/keyframes-simple-in.png"));
     action->setIcon(icon);
@@ -278,6 +343,7 @@ void KeyframesDock::setupActions()
 
     action = new QAction(tr("Set Second Simple Keyframe"), this);
     action->setShortcut(QKeySequence(Qt::Key_BraceRight));
+    action->setWhatsThis("https://forum.shotcut.org/t/simple-keyframes/43639/1");
     icon = QIcon::fromTheme("keyframes-simple-out",
                             QIcon(":/icons/oxygen/32x32/actions/keyframes-simple-out.png"));
     action->setIcon(icon);
@@ -1011,6 +1077,12 @@ void KeyframesDock::setupActions()
     });
     Actions.add("keyframesRemoveAction", action);
 
+    action = new QAction(tr("Match First Keyframe Value"), this);
+    connect(action, &QAction::triggered, this, [this]() {
+        m_model.matchFirstValue(currentParameter());
+    });
+    Actions.add("keyframesMatchFirstAction", action);
+
     action = new QAction(tr("Rebuild Audio Waveform"), this);
     action->setEnabled(Settings.timelineShowWaveforms());
     connect(action, &QAction::triggered, this, [&](bool checked) {
@@ -1076,6 +1148,12 @@ void KeyframesDock::setupActions()
     Actions.add("keyframesToggleKeyframeAction", action);
 }
 
+/*!
+    \qmlmethod int KeyframesDock::seekPrevious()
+    \brief Seeks the playhead to the previous keyframe position.
+    Returns the new playhead position in frames.
+*/
+
 int KeyframesDock::seekPrevious()
 {
     if (m_qmlProducer) {
@@ -1089,6 +1167,12 @@ int KeyframesDock::seekPrevious()
     }
     return 0;
 }
+
+/*!
+    \qmlmethod int KeyframesDock::seekNext()
+    \brief Seeks the playhead to the next keyframe position.
+    Returns the new playhead position in frames.
+*/
 
 int KeyframesDock::seekNext()
 {
@@ -1160,6 +1244,21 @@ void KeyframesDock::setTimeScale(double value)
     emit timeScaleChanged();
 }
 
+void KeyframesDock::setZoomScale(double scale)
+{
+    const double clamped = qBound(0.01, scale, 27.01);
+    if (!m_qview.rootObject()) {
+        setTimeScale(clamped);
+        return;
+    }
+    emit setZoom(std::pow(std::max(0.0, clamped - 0.01), 1.0 / 3.0));
+}
+
+/*!
+    \qmlmethod void KeyframesDock::load(bool force)
+    \brief Loads (or reloads if \a force is \c true) the Keyframes panel for the current filter.
+*/
+
 void KeyframesDock::load(bool force)
 {
     LOG_DEBUG() << "begin" << m_qview.source().isEmpty() << force;
@@ -1187,6 +1286,11 @@ void KeyframesDock::load(bool force)
         emit timeScaleChanged();
     }
 }
+
+/*!
+    \qmlmethod void KeyframesDock::reload()
+    \brief Reloads the keyframes model for the current filter without resetting the view.
+*/
 
 void KeyframesDock::reload()
 {
@@ -1222,6 +1326,9 @@ void KeyframesDock::onKeyframeRightClicked()
     }
     m_keyTypePrevMenu->setEnabled(!firstKey);
     m_keyTypeNextMenu->setEnabled(!lastKey);
+    Actions["keyframesMatchFirstAction"]->setVisible(
+        lastKey && m_model.keyframeCount(currentParameter()) >= 2
+        && m_model.data(m_model.index(currentParameter()), KeyframesModel::LoopRole).toBool());
     m_keyMenu->popup(QCursor::pos());
 }
 

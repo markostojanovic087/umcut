@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,6 +18,7 @@
 #include "filtercontroller.h"
 
 #include "Logger.h"
+#include "addonmetadataparser.h"
 #include "mltcontroller.h"
 #include "qmltypes/qmlapplication.h"
 #include "qmltypes/qmlfilter.h"
@@ -27,10 +28,26 @@
 #include "shotcut_mlt_properties.h"
 
 #include <MltLink.h>
+#include <QApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QTimerEvent>
+
+static bool isExperimentalEnabled()
+{
+    return qApp && qApp->property("experimental").toBool();
+}
+
+static QString addOnServiceFromObjectName(const QString &objectName)
+{
+    static const QString kPrefix = QStringLiteral("addOn.");
+    if (!objectName.startsWith(kPrefix))
+        return QString();
+
+    return objectName.mid(kPrefix.size());
+}
 
 FilterController::FilterController(QObject *parent)
     : QObject(parent)
@@ -39,6 +56,10 @@ FilterController::FilterController(QObject *parent)
     , m_currentFilterIndex(QmlFilter::NoCurrentFilter)
 {
     startTimer(0);
+    QObject::connect(&m_addOnServiceModel,
+                     &AddOnServiceModel::enabledServicesChanged,
+                     this,
+                     &FilterController::handleAddOnServicesChanged);
     connect(&m_attachedModel, SIGNAL(changed()), this, SLOT(handleAttachedModelChange()));
     connect(&m_attachedModel,
             SIGNAL(modelAboutToBeReset()),
@@ -60,6 +81,53 @@ FilterController::FilterController(QObject *parent)
             SIGNAL(duplicateAddFailed(int)),
             this,
             SLOT(handleAttachDuplicateFailed(int)));
+
+    connect(&m_attachedModel,
+            &QAbstractItemModel::rowsMoved,
+            this,
+            [this](const QModelIndex &, int first, int last, const QModelIndex &, int destination) {
+                const int count = last - first + 1;
+                if (m_currentFilterIndex >= first && m_currentFilterIndex <= last)
+                    m_currentFilterIndex += destination > last ? destination - last - 1
+                                                               : destination - first;
+                else if (destination > last && m_currentFilterIndex > last
+                         && m_currentFilterIndex < destination)
+                    m_currentFilterIndex -= count;
+                else if (destination < first && m_currentFilterIndex >= destination
+                         && m_currentFilterIndex < first)
+                    m_currentFilterIndex += count;
+                if (m_currentFilter)
+                    emit currentFilterChanged(m_currentFilter.data(),
+                                              m_attachedModel.getMetadata(m_currentFilterIndex),
+                                              m_currentFilterIndex);
+            });
+}
+
+FilterController::~FilterController()
+{
+    delete m_addOnTempDir;
+}
+
+void FilterController::handleAddOnServicesChanged()
+{
+    auto *source = static_cast<InternalMetadataModel *>(m_metadataModel.sourceModel());
+    if (!source)
+        return;
+
+    // Remove previously generated add-on metadata entries.
+    for (int i = source->list().size() - 1; i >= 0; --i) {
+        QmlMetadata *meta = source->get(i);
+        if (meta && meta->objectName().startsWith(QStringLiteral("addOn."))) {
+            source->remove(i);
+        }
+    }
+
+    if (!isExperimentalEnabled())
+        return;
+
+    // Rebuild from current enabled service list.
+    QScopedPointer<Mlt::Properties> mltFilters(MLT.repository()->filters());
+    loadAddOnFilterMetadata(mltFilters.data());
 }
 
 void FilterController::loadFilterMetadata()
@@ -67,61 +135,281 @@ void FilterController::loadFilterMetadata()
     QScopedPointer<Mlt::Properties> mltFilters(MLT.repository()->filters());
     QScopedPointer<Mlt::Properties> mltLinks(MLT.repository()->links());
     QScopedPointer<Mlt::Properties> mltProducers(MLT.repository()->producers());
-    QDir dir = QmlUtilities::qmlDir();
-    dir.cd("filters");
-    foreach (QString dirName,
+    QScopedPointer<Mlt::Properties> mltTransitions(MLT.repository()->transitions());
+    QList<QDir> dirs;
+    auto dir = QmlUtilities::qmlDir();
+    if (dir.cd("filters"))
+        dirs.append(dir);
+    dir = QDir(Settings.appDataLocation());
+    if (dir.cd("extensions") && dir.cd("filters"))
+        dirs.append(dir);
+    for (auto dir : dirs) {
+        for (const auto &dirName :
              dir.entryList(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Executable)) {
-        QDir subdir = dir;
-        subdir.cd(dirName);
-        subdir.setFilter(QDir::Files | QDir::NoDotAndDotDot | QDir::Readable);
-        subdir.setNameFilters(QStringList("meta*.qml"));
-        foreach (QString fileName, subdir.entryList()) {
-            LOG_DEBUG() << "reading filter metadata" << dirName << fileName;
-            QQmlComponent component(QmlUtilities::sharedEngine(), subdir.absoluteFilePath(fileName));
-            QmlMetadata *meta = qobject_cast<QmlMetadata *>(component.create());
-            if (meta) {
-                QScopedPointer<Mlt::Properties> mltMetadata(
-                    MLT.repository()->metadata(mlt_service_filter_type,
-                                               meta->mlt_service().toLatin1().constData()));
-                QString version;
-                if (mltMetadata && mltMetadata->is_valid() && mltMetadata->get("version")) {
-                    version = QString::fromLatin1(mltMetadata->get("version"));
-                    if (version.startsWith("lavfi"))
-                        version.remove(0, 5);
-                }
-
-                // Check if mlt_service is available.
-                if (mltFilters->get_data(meta->mlt_service().toLatin1().constData()) &&
-                    // Check if MLT glaxnimate producer is available if needed
-                    ("maskGlaxnimate" != meta->objectName() || mltProducers->get_data("glaxnimate"))
-                    && (version.isEmpty() || meta->isMltVersion(version))) {
-                    LOG_DEBUG() << "added filter" << meta->name();
-                    meta->loadSettings();
-                    meta->setPath(subdir);
-                    meta->setParent(0);
-                    addMetadata(meta);
-
-                    // Check if a keyframes minimum version is required.
-                    if (!version.isEmpty() && meta->keyframes()) {
-                        meta->setProperty("version", version);
-                        meta->keyframes()->checkVersion(version);
+            QDir subdir = dir;
+            subdir.cd(dirName);
+            subdir.setFilter(QDir::Files | QDir::NoDotAndDotDot | QDir::Readable);
+            subdir.setNameFilters(QStringList("meta*.qml"));
+            for (const auto &fileName : subdir.entryList()) {
+                LOG_DEBUG() << "reading filter metadata" << dirName << fileName;
+                QQmlComponent component(QmlUtilities::sharedEngine(),
+                                        subdir.absoluteFilePath(fileName));
+                QmlMetadata *meta = qobject_cast<QmlMetadata *>(component.create());
+                if (meta) {
+                    QScopedPointer<Mlt::Properties> mltMetadata(
+                        MLT.repository()->metadata(mlt_service_filter_type,
+                                                   meta->mlt_service().toLatin1().constData()));
+                    QString version;
+                    if (mltMetadata && mltMetadata->is_valid() && mltMetadata->get("version")) {
+                        version = QString::fromLatin1(mltMetadata->get("version"));
+                        if (version.startsWith("lavfi"))
+                            version.remove(0, 5);
                     }
-                } else if (meta->type() == QmlMetadata::Link
-                           && mltLinks->get_data(meta->mlt_service().toLatin1().constData())) {
-                    LOG_DEBUG() << "added link" << meta->name();
-                    meta->loadSettings();
-                    meta->setPath(subdir);
-                    meta->setParent(0);
-                    addMetadata(meta);
-                }
 
-                if (meta->isDeprecated())
-                    meta->setName(meta->name() + " " + tr("(DEPRECATED)"));
-            } else if (!meta) {
-                LOG_WARNING() << component.errorString();
+                    // Check if mlt_service is available.
+                    if (mltFilters->get_data(meta->mlt_service().toLatin1().constData()) &&
+                        // Check if MLT glaxnimate producer is available if needed
+                        ("maskGlaxnimate" != meta->objectName()
+                         || mltProducers->get_data("glaxnimate"))
+                        && ("vulkanMaskGlaxnimate" != meta->objectName()
+                            || (mltProducers->get_data("glaxnimate")
+                                && mltFilters->get_data("placebo.source_matte")))
+                        && ("vulkanMaskFromFile" != meta->objectName()
+                            || mltFilters->get_data("placebo.source_matte"))
+                        && ("vulkanMaskSimpleShape" != meta->objectName()
+                            || mltFilters->get_data("placebo.matte"))
+                        && ("maskGradient" != meta->objectName()
+                            || mltFilters->get_data("placebo.matte"))
+                        && ("vulkanMaskApply" != meta->objectName()
+                            || mltTransitions->get_data("placebo.blend"))
+                        && (version.isEmpty() || meta->isMltVersion(version))) {
+                        LOG_DEBUG() << "added filter" << meta->name();
+                        meta->loadSettings();
+                        meta->setPath(subdir);
+                        meta->setParent(0);
+                        addMetadata(meta);
+
+                        // Check if a keyframes minimum version is required.
+                        if (!version.isEmpty() && meta->keyframes()) {
+                            meta->setProperty("version", version);
+                            meta->keyframes()->checkVersion(version);
+                        }
+                    } else if (meta->type() == QmlMetadata::Link
+                               && mltLinks->get_data(meta->mlt_service().toLatin1().constData())) {
+                        LOG_DEBUG() << "added link" << meta->name();
+                        meta->loadSettings();
+                        meta->setPath(subdir);
+                        meta->setParent(0);
+                        addMetadata(meta);
+                    }
+
+                    if (meta->isDeprecated())
+                        meta->setName(meta->name() + " " + tr("(DEPRECATED)"));
+                } else if (!meta) {
+                    LOG_WARNING() << component.errorString();
+                }
             }
         }
     };
+
+    if (isExperimentalEnabled())
+        loadAddOnFilterMetadata(mltFilters.data());
+}
+
+void FilterController::loadAddOnFilterMetadata(Mlt::Properties *mltFilters)
+{
+    if (!mltFilters || !mltFilters->is_valid())
+        return;
+
+    m_addOnDescriptors.clear();
+
+    const QStringList services = m_addOnServiceModel.enabledServices();
+    for (const auto &service : services) {
+        if (!mltFilters->get_data(service.toLatin1().constData())) {
+            LOG_WARNING() << "Add-on service unavailable" << service;
+            continue;
+        }
+
+        QScopedPointer<Mlt::Properties> mltMetadata(
+            MLT.repository()->metadata(mlt_service_filter_type, service.toLatin1().constData()));
+        if (!mltMetadata || !mltMetadata->is_valid()) {
+            LOG_WARNING() << "Failed to query metadata for add-on service" << service;
+            continue;
+        }
+
+        const AddOnFilterDescriptor descriptor = AddOnMetadataParser::parse(service,
+                                                                            mltMetadata.data());
+        LOG_DEBUG() << "add-on metadata" << service << "propertyCount"
+                    << descriptor.parameters.size();
+        m_addOnDescriptors[service] = descriptor;
+
+        auto meta = new QmlMetadata;
+        meta->setType(QmlMetadata::Filter);
+        meta->setObjectName(QStringLiteral("addOn.%1").arg(service));
+        meta->set_mlt_service(service);
+        meta->setName(descriptor.title);
+        meta->setProperty("keywords", AddOnQmlGenerator::keywordsForDescriptor(descriptor));
+        meta->loadSettings();
+        meta->setIsAudio(descriptor.isAudio);
+        if (AddOnQmlGenerator::isVulkanDescriptor(descriptor)) {
+            meta->setIsVulkan(true);
+        }
+
+        QStringList keyframeableProperties;
+        QStringList simpleProperties;
+        bool sawFullRect = false;
+        for (const auto &parameter : descriptor.parameters) {
+            const QString earlyType = parameter.type.trimmed().toLower();
+            const QString earlyWidget = parameter.widget.trimmed().toLower();
+            const bool fullRect = !descriptor.isAudio && !parameter.isReadOnly
+                                  && earlyType == QStringLiteral("rect")
+                                  && earlyWidget != QStringLiteral("point")
+                                  && earlyWidget != QStringLiteral("size");
+            bool extraFullRect = false;
+            if (fullRect) {
+                extraFullRect = sawFullRect;
+                sawFullRect = true;
+            }
+            if (!parameter.supportsKeyframes)
+                continue;
+
+            auto *keyParam = new QmlKeyframesParameter(meta->keyframes());
+            const QString paramType = parameter.type.trimmed().toLower();
+            const QString displayName = parameter.title.isEmpty() ? parameter.name
+                                                                  : parameter.title;
+            keyParam->setProperty("name", displayName);
+            keyParam->setProperty("property", parameter.name);
+
+            const bool isNumericType = paramType == QStringLiteral("integer")
+                                       || paramType == QStringLiteral("float");
+            const bool isColorType = paramType == QStringLiteral("color");
+            const QString widget = parameter.widget.trimmed().toLower();
+            const bool isPointOrSizeWidget = widget == QStringLiteral("point")
+                                             || widget == QStringLiteral("size");
+            const bool isRectangleType = paramType == QStringLiteral("rect")
+                                         && !isPointOrSizeWidget;
+
+            keyParam->setProperty("isCurve", isNumericType);
+            keyParam->setProperty("isColor", isColorType);
+            keyParam->setProperty("isRectangle", isRectangleType);
+            if (!parameter.unit.isEmpty())
+                keyParam->setProperty("units", parameter.unit);
+
+            if (isNumericType) {
+                bool okMin = false;
+                bool okMax = false;
+                const double minValue = parameter.minimum.toDouble(&okMin);
+                const double maxValue = parameter.maximum.toDouble(&okMax);
+                keyParam->setProperty("minimum", okMin ? minValue : 0.0);
+                keyParam->setProperty("maximum", okMax ? maxValue : 100.0);
+            }
+
+            auto parameterList = meta->keyframes()->parameters();
+            if (parameterList.append)
+                parameterList.append(&parameterList, keyParam);
+
+            keyframeableProperties << parameter.name;
+            if (!extraFullRect)
+                simpleProperties << parameter.name;
+        }
+
+        if (!keyframeableProperties.isEmpty()) {
+            meta->keyframes()->setProperty("allowAnimateIn", true);
+            meta->keyframes()->setProperty("allowAnimateOut", true);
+            meta->keyframes()->setProperty("simpleProperties", simpleProperties);
+        }
+
+        addMetadata(meta);
+    }
+}
+
+bool FilterController::ensureAddOnTempDir()
+{
+    if (!m_addOnTempDir) {
+        m_addOnTempDir = new QTemporaryDir(QDir::tempPath() + "/shotcut-addon-XXXXXX");
+    }
+    if (!m_addOnTempDir || !m_addOnTempDir->isValid()) {
+        LOG_WARNING() << "Add-on temporary directory is invalid";
+        return false;
+    }
+    return true;
+}
+
+bool FilterController::ensureAddOnFilterQml(QmlMetadata *meta)
+{
+    if (!meta)
+        return false;
+
+    const QString service = addOnServiceFromObjectName(meta->objectName());
+    if (service.isEmpty())
+        return true;
+
+    if (!ensureAddOnTempDir())
+        return false;
+
+    // The QML type loader caches the directory listing of every folder it loads from and never
+    // invalidates it. Writing a new file into a folder it has already scanned makes it report
+    // "File name case mismatch" and the filter UI stays blank. Give each service its own folder
+    // so a generated file is always written before that folder is first scanned.
+    QDir tempDir(m_addOnTempDir->path());
+    if (!tempDir.exists(service) && !tempDir.mkpath(service)) {
+        LOG_WARNING() << "Failed to create add-on temporary directory for" << service;
+        return false;
+    }
+    tempDir = QDir(tempDir.absoluteFilePath(service));
+
+    const QString cachedFileName = QStringLiteral("ui.qml");
+    const QString vuiFileName = QStringLiteral("vui.qml");
+    if (QFileInfo::exists(tempDir.filePath(cachedFileName))) {
+        meta->setPath(tempDir);
+        meta->setQmlFileName(cachedFileName);
+        meta->setVuiFileName(QFileInfo::exists(tempDir.filePath(vuiFileName)) ? vuiFileName
+                                                                              : QString());
+        return true;
+    }
+
+    AddOnFilterDescriptor descriptor;
+    const auto it = m_addOnDescriptors.constFind(service);
+    if (it != m_addOnDescriptors.constEnd()) {
+        descriptor = it.value();
+    } else {
+        LOG_WARNING() << "No cached descriptor for add-on service" << service
+                      << "- reloading metadata";
+
+        QScopedPointer<Mlt::Properties> mltMetadata(
+            MLT.repository()->metadata(mlt_service_filter_type, service.toLatin1().constData()));
+        if (!mltMetadata || !mltMetadata->is_valid()) {
+            LOG_WARNING() << "Failed to query metadata for add-on service" << service;
+            return false;
+        }
+
+        descriptor = AddOnMetadataParser::parse(service, mltMetadata.data());
+        m_addOnDescriptors.insert(service, descriptor);
+    }
+
+    QString generationError;
+    if (!m_addOnQmlGenerator.generate(descriptor, tempDir, cachedFileName, &generationError)) {
+        LOG_WARNING() << "Failed to generate add-on UI QML for" << service << generationError;
+        return false;
+    } else {
+        LOG_INFO() << "Generated add-on UI QML file:" << tempDir.filePath(cachedFileName);
+    }
+
+    const QString cachedMetaFileName = QStringLiteral("meta.qml");
+    if (!m_addOnQmlGenerator.generateMetaQml(descriptor,
+                                             tempDir,
+                                             cachedFileName,
+                                             cachedMetaFileName,
+                                             &generationError)) {
+        LOG_WARNING() << "Failed to generate add-on meta QML for" << service << generationError;
+    } else {
+        LOG_INFO() << "Generated add-on meta QML file:" << tempDir.filePath(cachedMetaFileName);
+    }
+
+    meta->setPath(tempDir);
+    meta->setQmlFileName(cachedFileName);
+    meta->setVuiFileName(QFileInfo::exists(tempDir.filePath(vuiFileName)) ? vuiFileName : QString());
+    return true;
 }
 
 QmlMetadata *FilterController::metadata(const QString &id)
@@ -206,6 +494,23 @@ void FilterController::onUndoOrRedo(Mlt::Service &service)
     }
 }
 
+void FilterController::onFilterEdited(Mlt::Service &service, const QStringList &properties)
+{
+    MLT.refreshConsumer();
+    if (m_currentFilter && m_mltService.is_valid()
+        && service.get_service() == m_mltService.get_service()) {
+        pauseUndoTracking();
+        if (properties.contains(kShotcutAnimInProperty))
+            emit m_currentFilter->animateInChanged();
+        if (properties.contains(kShotcutAnimOutProperty))
+            emit m_currentFilter->animateOutChanged();
+        for (const auto &property : properties)
+            emit m_currentFilter->changed(property);
+        resumeUndoTracking();
+    }
+    emit filterChanged(&service);
+}
+
 void FilterController::timerEvent(QTimerEvent *event)
 {
     loadFilterMetadata();
@@ -227,7 +532,7 @@ void FilterController::setProducer(Mlt::Producer *producer)
 {
     m_attachedModel.setProducer(producer);
     if (producer && producer->is_valid()) {
-        m_metadataModel.updateFilterMask(!MLT.isTrackProducer(*producer),
+        m_metadataModel.updateFilterMask(MLT.isClipProducer(*producer),
                                          producer->type() == mlt_service_chain_type,
                                          producer->type() == mlt_service_playlist_type,
                                          producer->type() == mlt_service_tractor_type,
@@ -254,12 +559,19 @@ void FilterController::setCurrentFilter(int attachedIndex)
     }
 
     QmlMetadata *meta = m_attachedModel.getMetadata(m_currentFilterIndex);
-    QmlFilter *filter = 0;
+    QmlFilter *filter = nullptr;
     if (meta) {
-        emit currentFilterChanged(nullptr, nullptr, QmlFilter::NoCurrentFilter);
-        m_mltService = m_attachedModel.getService(m_currentFilterIndex);
-        if (!m_mltService.is_valid())
+        if (meta->objectName().startsWith(QStringLiteral("addOn.")) && !ensureAddOnFilterQml(meta)) {
+            emit statusChanged(tr("Failed to prepare add-on filter user interface."));
+            emit currentFilterChanged(nullptr, nullptr, QmlFilter::NoCurrentFilter);
+            m_currentFilter.reset();
             return;
+        }
+        emit currentFilterChanged(nullptr, nullptr, QmlFilter::NoCurrentFilter);
+        std::unique_ptr<Mlt::Service> service(m_attachedModel.getService(m_currentFilterIndex));
+        if (!service || !service->is_valid())
+            return;
+        m_mltService = Mlt::Service(service->get_service());
         filter = new QmlFilter(m_mltService, meta);
         filter->setIsNew(m_mltService.get_int(kNewFilterProperty));
         m_mltService.clear(kNewFilterProperty);
@@ -278,7 +590,7 @@ void FilterController::onGainChanged()
     if (m_currentFilter) {
         QString name = m_currentFilter->objectNameOrService();
         if (name == QStringLiteral("audioGain")) {
-            emit m_currentFilter->changed();
+            emit m_currentFilter->changed(QStringLiteral("level"));
         }
     }
 }
@@ -430,4 +742,34 @@ void FilterController::addOrEditFilter(Mlt::Filter *filter, const QStringList &k
         serviceIndex = m_attachedModel.addService(filter);
     }
     setCurrentFilter(serviceIndex);
+}
+
+void FilterController::setTrackTransitionService(const QString &service)
+{
+    if (service == QStringLiteral("qtblend")) {
+        m_metadataModel.setHidden("qtBlendMode", false);
+        m_metadataModel.setHidden("blendMode", true);
+        m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
+    } else if (service == QStringLiteral("frei0r.cairoblend")) {
+        m_metadataModel.setHidden("qtBlendMode", true);
+        m_metadataModel.setHidden("blendMode", false);
+        m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
+    } else if (service == QStringLiteral("movit.overlay")) {
+        m_metadataModel.setHidden("qtBlendMode", true);
+        m_metadataModel.setHidden("blendMode", true);
+        m_metadataModel.setHidden("movitBlendMode", false);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
+    } else if (service == QStringLiteral("placebo.blend")) {
+        m_metadataModel.setHidden("qtBlendMode", true);
+        m_metadataModel.setHidden("blendMode", true);
+        m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", false);
+    } else {
+        m_metadataModel.setHidden("qtBlendMode", true);
+        m_metadataModel.setHidden("blendMode", true);
+        m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
+    }
 }

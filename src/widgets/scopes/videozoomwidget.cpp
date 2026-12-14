@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2023 Meltytech, LLC
+ * Copyright (c) 2019-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -149,6 +149,8 @@ void VideoZoomWidget::paintEvent(QPaintEvent *)
     const uint8_t *pImg = m_frame.get_image(mlt_image_rgb);
     int iWidth = m_frame.get_image_width();
     int iHeight = m_frame.get_image_height();
+    if (!pImg || iWidth < 1 || iHeight < 1)
+        return;
     int wWidth = width() - (width() % m_zoom);
     int wHeight = height() - (height() % m_zoom);
     int ix = m_imageOffset.x();
@@ -256,23 +258,34 @@ void VideoZoomWidget::wheelEvent(QWheelEvent *event)
         return;
 
     QPoint steps = event->angleDelta() / 8 / 15;
-    int newZoom = qBound(MIN_ZOOM, m_zoom + steps.y(), MAX_ZOOM);
 
-    if (newZoom != m_zoom) {
-        // Zoom in on the center pixel.
+    if (event->modifiers() == Qt::ControlModifier) {
+        // Ctrl + wheel to zoom in/out
+        int newZoom = qBound(MIN_ZOOM, m_zoom + steps.y(), MAX_ZOOM);
+        if (newZoom != m_zoom) {
+            // Zoom in on the center pixel.
+            int iWidth = m_frame.get_image_width();
+            int iHeight = m_frame.get_image_height();
+            int maxOffsetX = iWidth - (width() / newZoom);
+            int maxOffsetY = iHeight - (height() / newZoom);
+            QPoint centerPixel = posToPixel(rect().center());
+            m_imageOffset.setX(centerPixel.x() - (width() / newZoom / 2));
+            m_imageOffset.setX(qBound(0, m_imageOffset.x(), maxOffsetX));
+            m_imageOffset.setY(centerPixel.y() - (height() / newZoom / 2));
+            m_imageOffset.setY(qBound(0, m_imageOffset.y(), maxOffsetY));
+            m_zoom = newZoom;
+
+            locker.unlock();
+            emit zoomChanged(m_zoom);
+            update();
+        }
+    } else if (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::AltModifier) {
         int iWidth = m_frame.get_image_width();
         int iHeight = m_frame.get_image_height();
-        int maxOffsetX = iWidth - (width() / newZoom);
-        int maxOffsetY = iHeight - (height() / newZoom);
-        QPoint centerPixel = posToPixel(rect().center());
-        m_imageOffset.setX(centerPixel.x() - (width() / newZoom / 2));
-        m_imageOffset.setX(qBound(0, m_imageOffset.x(), maxOffsetX));
-        m_imageOffset.setY(centerPixel.y() - (height() / newZoom / 2));
-        m_imageOffset.setY(qBound(0, m_imageOffset.y(), maxOffsetY));
-        m_zoom = newZoom;
-
-        locker.unlock();
-        emit zoomChanged(m_zoom);
+        int maxOffsetX = iWidth - (width() / m_zoom);
+        int maxOffsetY = iHeight - (height() / m_zoom);
+        m_imageOffset.setX(qBound(0, m_imageOffset.x() + steps.x() * m_zoom, maxOffsetX));
+        m_imageOffset.setY(qBound(0, m_imageOffset.y() + steps.y() * m_zoom, maxOffsetY));
         update();
     }
 
@@ -297,12 +310,15 @@ QPoint VideoZoomWidget::posToPixel(const QPoint &pos)
 
 VideoZoomWidget::PixelValues VideoZoomWidget::pixelToValues(const QPoint &pixel)
 {
-    PixelValues values;
+    PixelValues values = {};
     int iWidth = m_frame.get_image_width();
     int iHeight = m_frame.get_image_height();
     int imageOffset = iWidth * pixel.y() + pixel.x();
-    const uint8_t *pRgb = m_frame.get_image(mlt_image_rgb) + imageOffset * 3;
+    const uint8_t *pRgbBase = m_frame.get_image(mlt_image_rgb);
     const uint8_t *pYuv = m_frame.get_image(mlt_image_yuv420p);
+    if (!pRgbBase || !pYuv)
+        return values;
+    const uint8_t *pRgb = pRgbBase + imageOffset * 3;
     const uint8_t *pY = pYuv + imageOffset;
     const uint8_t *pU = pYuv + (iWidth * iHeight) + (iWidth / 2 * (pixel.y() / 2))
                         + (pixel.x() / 2);

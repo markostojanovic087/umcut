@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -36,7 +36,104 @@
 #include <QGuiApplication>
 #include <QIODevice>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QtXml>
+
+/*!
+    \qmltype Filter
+    \inqmlmodule org.shotcut.qml
+    \brief Provides access to the current filter's properties, keyframes, and presets.
+
+    \c Filter is the primary scripting interface for filter UI panels and VUI overlays.
+    Each filter's QML file receives a \c filter context property of this type.
+    Use it to read and write MLT service properties, manage keyframes,
+    load/save presets, and trigger analysis jobs.
+
+    \code
+    // Inside a filter's QML panel:
+    filter.set("level", slider.value)
+    var current = filter.getDouble("level")
+    filter.startUndoParameterCommand("Change Level")
+    filter.set("level", newValue)
+    filter.endUndoCommand()
+    \endcode
+*/
+
+/*!
+    \qmlsignal Filter::presetsChanged()
+    \brief Emitted when the list of saved presets changes.
+*/
+
+/*!
+    \qmlsignal Filter::analyzeFinished(bool isSuccess)
+    \brief Emitted when an analysis job completes. \a isSuccess is \c true on success.
+*/
+
+/*!
+    \qmlsignal Filter::changed(string name)
+    \brief Emitted when any filter property changes. \a name is the property name,
+    or empty if multiple properties changed.
+*/
+
+/*!
+    \qmlsignal Filter::inChanged(int delta)
+    \brief Emitted when the filter's in-point changes. \a delta is the frame offset.
+*/
+
+/*!
+    \qmlsignal Filter::outChanged(int delta)
+    \brief Emitted when the filter's out-point changes. \a delta is the frame offset.
+*/
+
+/*!
+    \qmlsignal Filter::animateInChanged()
+    \brief Emitted when \l animateIn changes.
+*/
+
+/*!
+    \qmlsignal Filter::animateOutChanged()
+    \brief Emitted when \l animateOut changes.
+*/
+
+/*!
+    \qmlsignal Filter::animateInOutChanged()
+    \brief Emitted when either \l animateIn or \l animateOut changes.
+*/
+
+/*!
+    \qmlsignal Filter::durationChanged()
+    \brief Emitted when the filter's \l duration changes.
+*/
+
+/*!
+    \qmlsignal Filter::propertyChanged(string name)
+    \brief Emitted when a specific named property \a name changes. Use in bindings that
+    need to react to individual property updates.
+*/
+
+/*!
+    \qmlproperty bool Filter::isNew
+    \brief Whether this filter was just added or its UI is simply being reloaded.
+    Use this to set sensible initial property values on first load.
+*/
+
+/*!
+    \qmlproperty string Filter::path
+    \brief Absolute path to the directory containing this filter's QML files.
+    Use to load auxiliary QML files relative to the filter.
+*/
+
+/*!
+    \qmlproperty list<string> Filter::presets
+    \brief The list of saved preset names for this filter.
+    Notifies \l presetsChanged when the list changes.
+*/
+
+/*!
+    \qmlproperty bool Filter::blockSignals
+    \brief When \c true, suppresses all QML signals from this object.
+    Set while performing bulk property updates to avoid redundant UI refreshes.
+*/
 
 QmlFilter::QmlFilter()
     : QObject(nullptr)
@@ -72,55 +169,88 @@ QmlFilter::QmlFilter(Mlt::Service &mltService, const QmlMetadata *metadata, QObj
 
 QmlFilter::~QmlFilter() {}
 
+/*!
+    \qmlmethod string Filter::get(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a string.
+    If time \a position is \c -1 (default), returns the current value;
+    otherwise returns the control value at a keyframe or the interpolated value between keyframes.
+    To get an integer value, convert the result using \c parseInt(), e.g. \c parseInt(filter.get("someProperty")).
+*/
+
 QString QmlFilter::get(QString name, int position)
 {
     if (m_service.is_valid()) {
+        auto properties = propertiesForValueRead(name, position);
         if (position < 0)
-            return QString::fromUtf8(m_service.get(qUtf8Printable(name)));
+            return QString::fromUtf8(properties.get(qUtf8Printable(name)));
         else
-            return QString::fromUtf8(m_service.anim_get(qUtf8Printable(name), position, duration()));
+            return QString::fromUtf8(
+                properties.anim_get(qUtf8Printable(name), position, duration()));
     } else {
         return QString();
     }
 }
 
+/*!
+    \qmlmethod color Filter::getColor(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a \c color.
+    \a position defaults to \c -1 (current value).
+*/
+
 QColor QmlFilter::getColor(QString name, int position)
 {
     mlt_color color = {0, 0, 0, 0};
     if (m_service.is_valid()) {
+        auto properties = propertiesForValueRead(name, position);
         if (position < 0)
-            color = m_service.get_color(qUtf8Printable(name));
+            color = properties.get_color(qUtf8Printable(name));
         else
-            color = m_service.anim_get_color(qUtf8Printable(name), position, duration());
+            color = properties.anim_get_color(qUtf8Printable(name), position, duration());
     }
     return QColor(color.r, color.g, color.b, color.a);
 }
 
+/*!
+    \qmlmethod real Filter::getDouble(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a floating-point number.
+    \a position defaults to \c -1 (current value).
+*/
+
 double QmlFilter::getDouble(QString name, int position)
 {
     if (m_service.is_valid()) {
+        auto properties = propertiesForValueRead(name, position);
         if (position < 0)
-            return m_service.get_double(qUtf8Printable(name));
+            return properties.get_double(qUtf8Printable(name));
         else
-            return m_service.anim_get_double(qUtf8Printable(name), position, duration());
+            return properties.anim_get_double(qUtf8Printable(name), position, duration());
     } else {
         return 0.0;
     }
 }
 
+/*!
+    \qmlmethod rect Filter::getRect(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a \c rect.
+    The rectangle values are in the project coordinate space.
+    \a position defaults to \c -1 (current value).
+*/
+
 QRectF QmlFilter::getRect(QString name, int position)
 {
     if (!m_service.is_valid())
         return QRectF();
-    const char *s = m_service.get(qUtf8Printable(name));
+    auto properties = propertiesForValueRead(name, position);
+    const char *s = properties.get(qUtf8Printable(name));
     if (s) {
+        const bool hasPercent = ::strchr(s, '%');
         mlt_rect rect;
         if (position < 0) {
-            rect = m_service.get_rect(qUtf8Printable(name));
+            rect = properties.get_rect(qUtf8Printable(name));
         } else {
-            rect = m_service.anim_get_rect(qUtf8Printable(name), position, duration());
+            rect = properties.anim_get_rect(qUtf8Printable(name), position, duration());
         }
-        if (::strchr(s, '%')) {
+        if (hasPercent) {
             return QRectF(qRound(rect.x * MLT.profile().width()),
                           qRound(rect.y * MLT.profile().height()),
                           qRound(rect.w * MLT.profile().width()),
@@ -132,6 +262,12 @@ QRectF QmlFilter::getRect(QString name, int position)
         return QRectF(0.0, 0.0, 0.0, 0.0);
     }
 }
+
+/*!
+    \qmlmethod Filter::removeRectPercents(string name)
+    \brief Converts a rect property stored as percentages to absolute pixel values.
+    \a name is the MLT property to convert in-place.
+*/
 
 void QmlFilter::removeRectPercents(QString name)
 {
@@ -148,7 +284,8 @@ void QmlFilter::removeRectPercents(QString name)
                 int position;
                 mlt_keyframe_type keyType;
                 anim->key_get(i, position, keyType);
-                rect = m_service.anim_get_rect(qUtf8Printable(name), position, duration());
+                auto properties = propertiesForValueRead(name, position);
+                rect = properties.anim_get_rect(qUtf8Printable(name), position, duration());
                 auto r = QRectF(qRound(rect.x * MLT.profile().width()),
                                 qRound(rect.y * MLT.profile().height()),
                                 qRound(rect.w * MLT.profile().width()),
@@ -160,6 +297,11 @@ void QmlFilter::removeRectPercents(QString name)
         }
     }
 }
+
+/*!
+    \qmlmethod list<string> Filter::getGradient(string name)
+    \brief Returns the gradient stop colors for property \a name as a list of color strings.
+*/
 
 QStringList QmlFilter::getGradient(QString name)
 {
@@ -176,6 +318,44 @@ QStringList QmlFilter::getGradient(QString name)
     return list;
 }
 
+/*!
+    \qmlmethod Filter::set(string name, string value, int position = -1)
+    \brief Sets MLT property \a name to the string \a value.
+    If time \a position is given, sets a keyframe at that position.
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, color value, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to the color \a value, optionally at time \a position.
+    \a keyframeType is one of the \c mlt_keyframe_type enum values; use \c -1 for the default.
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, real value, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to the floating-point \a value, optionally at time \a position.
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, int value, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to the integer \a value, optionally at time \a position.
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, bool value, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to the boolean \a value, optionally at time \a position.
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, real x, real y, real width, real height, real opacity = 1.0, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to a rect specified by components, optionally at time \a position.
+    \a opacity is clamped to [0.0, 1.0].
+*/
+
+/*!
+    \qmlmethod Filter::set(string name, rect value, int position = -1, int keyframeType = -1)
+    \brief Sets MLT property \a name to the \a value rect, optionally at time \a position.
+*/
+
 void QmlFilter::set(QString name, QString value, int position)
 {
     if (!m_service.is_valid())
@@ -189,8 +369,7 @@ void QmlFilter::set(QString name, QString value, int position)
     } else {
         // Only set an animation keyframe if it does not already exist with the same value.
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
-        if (!animation.is_valid() || !animation.is_key(position)
-            || value != m_service.anim_get(qUtf8Printable(name), position, duration())) {
+        if (!animation.is_valid() || !animation.is_key(position) || value != get(name, position)) {
             m_service.anim_set(qUtf8Printable(name), qUtf8Printable(value), position, duration());
             emit changed(name);
             updateUndoCommand(name);
@@ -213,9 +392,8 @@ void QmlFilter::set(QString name, const QColor &value, int position, mlt_keyfram
     } else {
         // Only set an animation keyframe if it does not already exist with the same value.
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
-        auto mltColor = m_service.anim_get_color(qUtf8Printable(name), position, duration());
         if (!animation.is_valid() || !animation.is_key(position)
-            || value != QColor(mltColor.r, mltColor.g, mltColor.b, mltColor.a)) {
+            || value != getColor(name, position)) {
             m_service.anim_set(qUtf8Printable(name),
                                Util::mltColorFromQColor(value),
                                position,
@@ -247,7 +425,7 @@ void QmlFilter::set(QString name, double value, int position, mlt_keyframe_type 
         // Only set an animation keyframe if it does not already exist with the same value.
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
         if (!animation.is_valid() || !animation.is_key(position)
-            || value != m_service.anim_get_double(qUtf8Printable(name), position, duration())) {
+            || value != getDouble(name, position)) {
             mlt_keyframe_type type = getKeyframeType(animation, position, keyframeType);
             m_service.anim_set(qUtf8Printable(name), value, position, duration(), type);
             emit changed(name);
@@ -276,8 +454,9 @@ void QmlFilter::set(QString name, int value, int position, mlt_keyframe_type key
     } else {
         // Only set an animation keyframe if it does not already exist with the same value.
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
+        auto properties = propertiesForValueRead(name, position);
         if (!animation.is_valid() || !animation.is_key(position)
-            || value != m_service.anim_get_int(qUtf8Printable(name), position, duration())) {
+            || value != properties.anim_get_int(qUtf8Printable(name), position, duration())) {
             mlt_keyframe_type type = getKeyframeType(animation, position, keyframeType);
             m_service.anim_set(qUtf8Printable(name), value, position, duration(), type);
             emit changed(name);
@@ -311,7 +490,8 @@ void QmlFilter::set(QString name,
             updateUndoCommand(name);
         }
     } else {
-        mlt_rect rect = m_service.anim_get_rect(qUtf8Printable(name), position, duration());
+        auto properties = propertiesForValueRead(name, position);
+        mlt_rect rect = properties.anim_get_rect(qUtf8Printable(name), position, duration());
         // Only set an animation keyframe if it does not already exist with the same value.
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
         if (!animation.is_valid() || !animation.is_key(position) || x != rect.x || y != rect.y
@@ -333,6 +513,11 @@ void QmlFilter::set(QString name,
     }
 }
 
+/*!
+    \qmlmethod Filter::setGradient(string name, list<string> colors)
+    \brief Sets the gradient stops for property \a name from a list of \a colors strings.
+*/
+
 void QmlFilter::setGradient(QString name, const QStringList &gradient)
 {
     for (int i = 1; i <= 10; i++) {
@@ -351,6 +536,35 @@ void QmlFilter::set(QString name, const QRectF &rect, int position, mlt_keyframe
 {
     set(name, rect.x(), rect.y(), rect.width(), rect.height(), 1.0, position, keyframeType);
 }
+
+/*!
+    \qmlmethod Filter::setRectNoUndo(string name, rect value)
+    \brief Sets MLT property \a name to \a value without recording an undo command.
+    When undo tracking is already active, the value is copied into the undo baseline
+    so a later undo does not treat the write as a user edit.
+*/
+
+void QmlFilter::setRectNoUndo(const QString &name, const QRectF &rect)
+{
+    if (!m_service.is_valid() || name.isEmpty())
+        return;
+    const bool exists = m_service.get(qUtf8Printable(name));
+    if (exists) {
+        const mlt_rect current = m_service.get_rect(qUtf8Printable(name));
+        if (rect.x() == current.x && rect.y() == current.y && rect.width() == current.w
+            && rect.height() == current.h && current.o == 1.0)
+            return;
+    }
+    m_service.set(qUtf8Printable(name), rect.x(), rect.y(), rect.width(), rect.height(), 1.0);
+    // An empty baseline means tracking has not started. Do not create one here.
+    if (m_previousState.count())
+        m_previousState.pass_property(m_service, name.toUtf8().constData());
+}
+
+/*!
+    \qmlmethod Filter::loadPresets()
+    \brief Reloads the list of saved presets from disk and emits \l presetsChanged.
+*/
 
 void QmlFilter::loadPresets()
 {
@@ -373,6 +587,12 @@ void QmlFilter::loadPresets()
     }
     emit presetsChanged();
 }
+
+/*!
+    \qmlmethod int Filter::savePreset(list<string> propertyNames, string name = "")
+    \brief Saves the current values of \a propertyNames as a preset named \a name.
+    Returns the index of the new preset in \l presets.
+*/
 
 int QmlFilter::savePreset(const QStringList &propertyNames, const QString &name)
 {
@@ -408,6 +628,11 @@ int QmlFilter::savePreset(const QStringList &propertyNames, const QString &name)
     return m_presets.indexOf(name);
 }
 
+/*!
+    \qmlmethod Filter::deletePreset(string name)
+    \brief Deletes the saved preset named \a name.
+*/
+
 void QmlFilter::deletePreset(const QString &name)
 {
     QDir dir(Settings.appDataLocation());
@@ -418,6 +643,13 @@ void QmlFilter::deletePreset(const QString &name)
     m_presets.removeOne(name);
     emit presetsChanged();
 }
+
+/*!
+    \qmlmethod Filter::analyze(bool isAudio = false, bool deferJob = true)
+    \brief Starts an analysis job for this filter.
+    Set \a isAudio to \c true for audio filters. When \a deferJob is \c true
+    the job is queued rather than run immediately. Emits \l analyzeFinished when done.
+*/
 
 void QmlFilter::analyze(bool isAudio, bool deferJob)
 {
@@ -433,7 +665,10 @@ void QmlFilter::analyze(bool isAudio, bool deferJob)
     // get temp file for input xml
     QString filename(mltFilter.get("filename"));
     QScopedPointer<QTemporaryFile> tmp(Util::writableTemporaryFile(filename));
-    tmp->open();
+    if (!tmp->open()) {
+        LOG_ERROR() << "Failed to create temporary file" << tmp->fileName();
+        return;
+    }
 
     mltFilter.clear("results");
     int disable = mltFilter.get_int("disable");
@@ -482,12 +717,18 @@ void QmlFilter::analyze(bool isAudio, bool deferJob)
 
     // get temp filename for output xml
     QScopedPointer<QTemporaryFile> tmpTarget(Util::writableTemporaryFile(filename));
-    tmpTarget->open();
+    if (!tmpTarget->open()) {
+        LOG_ERROR() << "Failed to create temporary file" << tmpTarget->fileName();
+        return;
+    }
     tmpTarget->close();
 
     // parse xml
     QFile f1(tmp->fileName());
-    f1.open(QIODevice::ReadOnly);
+    if (!f1.open(QIODevice::ReadOnly)) {
+        LOG_ERROR() << "Failed to open temporary file for reading" << tmp->fileName();
+        return;
+    }
     QDomDocument dom(tmp->fileName());
     dom.setContent(&f1);
     f1.close();
@@ -522,8 +763,9 @@ void QmlFilter::analyze(bool isAudio, bool deferJob)
         if (!filename.isEmpty() && !QFile::exists(filename)) {
             job->setProperty("filename", filename);
             QFile file(filename);
-            file.open(QFile::WriteOnly);
-            file.write("");
+            if (file.open(QFile::WriteOnly)) {
+                file.write("");
+            }
         }
         if (deferJob) {
             QTimer::singleShot(0, this, [=]() { JOBS.add(job); });
@@ -533,6 +775,11 @@ void QmlFilter::analyze(bool isAudio, bool deferJob)
     }
 }
 
+/*!
+    \qmlmethod int Filter::framesFromTime(string time)
+    \brief Converts a timecode \a time string (HH:MM:SS.ms or MLT time format) to a frame number.
+*/
+
 int QmlFilter::framesFromTime(const QString &time)
 {
     if (MLT.producer()) {
@@ -541,11 +788,22 @@ int QmlFilter::framesFromTime(const QString &time)
     return 0;
 }
 
+/*!
+    \qmlmethod Filter::getHash()
+    \brief Computes a hash of the filter's input producer and stores it as the
+    \c shotcut:hash property. Used internally by analysis jobs.
+*/
+
 void QmlFilter::getHash()
 {
     if (m_service.is_valid())
         Util::getHash(m_service);
 }
+
+/*!
+    \qmlproperty int Filter::in
+    \brief The filter's in-point in frames, relative to the clip start.
+*/
 
 int QmlFilter::in()
 {
@@ -571,6 +829,11 @@ int QmlFilter::in()
     return result;
 }
 
+/*!
+    \qmlproperty int Filter::out
+    \brief The filter's out-point in frames, relative to the clip start.
+*/
+
 int QmlFilter::out()
 {
     int result = 0;
@@ -594,6 +857,12 @@ int QmlFilter::out()
     }
     return result;
 }
+
+/*!
+    \qmlproperty int Filter::animateIn
+    \brief Number of frames over which the "animate in" simple keyframe ramp runs.
+    Set to 0 to disable. Writing this triggers the \l animateInChanged signal.
+*/
 
 int QmlFilter::animateIn()
 {
@@ -628,6 +897,12 @@ void QmlFilter::setAnimateIn(int value)
         emit animateInChanged();
     }
 }
+
+/*!
+    \qmlproperty int Filter::animateOut
+    \brief Number of frames over which the "animate out" simple keyframe ramp runs.
+    Set to 0 to disable. Writing this triggers the \l animateOutChanged signal.
+*/
 
 int QmlFilter::animateOut()
 {
@@ -676,6 +951,11 @@ void QmlFilter::clearAnimateInOut()
         emit animateOutChanged();
 }
 
+/*!
+    \qmlproperty int Filter::duration
+    \brief Total duration of the filter in frames (\c out - \c in + 1).
+*/
+
 int QmlFilter::duration()
 {
     return out() - in() + 1;
@@ -693,16 +973,32 @@ Mlt::Animation QmlFilter::getAnimation(const QString &name)
     return Mlt::Animation();
 }
 
+/*!
+    \qmlmethod int Filter::keyframeCount(string name)
+    \brief Returns the number of keyframes set on property \a name.
+*/
+
 int QmlFilter::keyframeCount(const QString &name)
 {
     return getAnimation(name).key_count();
 }
+
+/*!
+    \qmlmethod Filter::resetProperty(string name)
+    \brief Removes all keyframes for property \a name and resets it to its default value.
+*/
 
 void QmlFilter::resetProperty(const QString &name)
 {
     m_service.clear(qUtf8Printable(name));
     emit changed(name.toUtf8().constData());
 }
+
+/*!
+    \qmlmethod Filter::clearSimpleAnimation(string name)
+    \brief Clears the "animate in/out" simple keyframe mode for property \a name,
+    leaving only the static value at the current time position.
+*/
 
 void QmlFilter::clearSimpleAnimation(const QString &name)
 {
@@ -789,6 +1085,39 @@ int QmlFilter::keyframeIndex(Mlt::Animation &animation, int position)
     return result;
 }
 
+// Returns properties for reading the value at position. Normally this wraps
+// the service properties. At the original endpoint of a loop, playback
+// evaluates to the first value, but controls need the authored endpoint value.
+//
+// For that endpoint, return a temporary copy with looping disabled so the
+// existing typed MLT getters can read the authored value using the same
+// locale and profile. Never disable looping on the live animation: rendering
+// may read it concurrently. Changes to the returned copy are not applied to
+// the service.
+Mlt::Properties QmlFilter::propertiesForValueRead(const QString &name, int position)
+{
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (43 << 8))
+    if (position >= 0) {
+        auto animation = getAnimation(name);
+        if (animation.is_valid() && animation.get_loop() && animation.key_count() >= 2
+            && position == animation.key_get_frame(animation.key_count() - 1)) {
+            Mlt::Properties properties;
+            properties.set_lcnumeric(mlt_properties_get_lcnumeric(m_service.get_properties()));
+            properties.set("_profile", m_service.get_data("_profile"), 0);
+            properties.set(qUtf8Printable(name), m_service.get(qUtf8Printable(name)));
+            properties.anim_get(qUtf8Printable(name), position, duration());
+            Mlt::Animation copy(properties.get_animation(qUtf8Printable(name)));
+            copy.set_loop(false);
+            return properties;
+        }
+    }
+#else
+    Q_UNUSED(name)
+    Q_UNUSED(position)
+#endif
+    return Mlt::Properties(m_service.get_properties());
+}
+
 void QmlFilter::startUndoTracking()
 {
     m_previousState = Mlt::Properties();
@@ -809,6 +1138,13 @@ void QmlFilter::stopUndoTracking()
     }
     m_previousState = Mlt::Properties();
 }
+
+/*!
+    \qmlmethod Filter::startUndoParameterCommand(string description = "")
+    \brief Begins an undo/redo command group for parameter changes.
+    All \l set() calls until \l endUndoCommand() are grouped as one undoable step.
+    \a description appears in the Edit > Undo menu.
+*/
 
 void QmlFilter::startUndoParameterCommand(const QString &desc)
 {
@@ -908,6 +1244,11 @@ void QmlFilter::updateUndoCommand(const QString &name)
     m_previousState.pass_property(m_service, name.toUtf8().constData());
 }
 
+/*!
+    \qmlmethod Filter::endUndoCommand()
+    \brief Ends the undo/redo command group started by \l startUndoParameterCommand().
+*/
+
 void QmlFilter::endUndoCommand()
 {
     if (!m_previousState.count()) {
@@ -942,17 +1283,34 @@ mlt_keyframe_type QmlFilter::getKeyframeType(Mlt::Animation &animation,
     return result;
 }
 
+/*!
+    \qmlmethod int Filter::getKeyFrameType(string name, int keyIndex)
+    \brief Returns the interpolation type (\c mlt_keyframe_type) of keyframe \a keyIndex
+    for property \a name.
+*/
+
 int QmlFilter::getKeyFrameType(const QString &name, int keyIndex)
 {
     Mlt::Animation animation = getAnimation(name);
     return (int) animation.key_get_type(keyIndex);
 }
 
+/*!
+    \qmlmethod Filter::setKeyFrameType(string name, int keyIndex, int type)
+    \brief Sets the interpolation \a type of keyframe \a keyIndex for property \a name.
+*/
+
 void QmlFilter::setKeyFrameType(const QString &name, int keyIndex, int type)
 {
     Mlt::Animation animation = getAnimation(name);
     animation.key_set_type(keyIndex, (mlt_keyframe_type) type);
 }
+
+/*!
+    \qmlmethod int Filter::getNextKeyframePosition(string name, int position)
+    \brief Returns the position of the next keyframe for property \a name
+    after time \a position, or \c -1 if none.
+*/
 
 int QmlFilter::getNextKeyframePosition(const QString &name, int position)
 {
@@ -964,6 +1322,12 @@ int QmlFilter::getNextKeyframePosition(const QString &name, int position)
     return result;
 }
 
+/*!
+    \qmlmethod int Filter::getPrevKeyframePosition(string name, int position)
+    \brief Returns the position of the previous keyframe for property \a name
+    before time \a position, or \c -1 if none.
+*/
+
 int QmlFilter::getPrevKeyframePosition(const QString &name, int position)
 {
     int result = -1;
@@ -974,12 +1338,23 @@ int QmlFilter::getPrevKeyframePosition(const QString &name, int position)
     return result;
 }
 
+/*!
+    \qmlmethod bool Filter::isAtLeastVersion(string version)
+    \brief Returns \c true if Shotcut's version is greater than or equal to \a version.
+    Use to guard features introduced in specific releases.
+*/
+
 bool QmlFilter::isAtLeastVersion(const QString &version)
 {
     QVersionNumber v1 = QVersionNumber::fromString(version);
     QVersionNumber v2 = QVersionNumber::fromString(m_metadata->property("version").toString());
     return v2 >= v1;
 }
+
+/*!
+    \qmlmethod Filter::deselect()
+    \brief Deselects the current filter in the Filters panel.
+*/
 
 void QmlFilter::deselect()
 {
@@ -1007,6 +1382,11 @@ bool QmlFilter::allowAnimateOut() const
     return false;
 }
 
+/*!
+    \qmlmethod Filter::copyParameters()
+    \brief Copies this filter's current parameters to the clipboard.
+*/
+
 void QmlFilter::copyParameters()
 {
     auto name = "color";
@@ -1015,6 +1395,12 @@ void QmlFilter::copyParameters()
     dummy.set("mlt_service", name);
     QGuiApplication::clipboard()->setText(MLT.XML(&dummy));
 }
+
+/*!
+    \qmlmethod Filter::pasteParameters(list<string> propertyNames)
+    \brief Pastes parameters from the clipboard into this filter,
+    restricted to the properties listed in \a propertyNames.
+*/
 
 void QmlFilter::pasteParameters(const QStringList &propertyNames)
 {
@@ -1026,16 +1412,33 @@ void QmlFilter::pasteParameters(const QStringList &propertyNames)
     }
     auto isChanged = false;
     for (const auto &name : propertyNames) {
-        if (producer.property_exists(name.toUtf8().constData())) {
-            LOG_DEBUG() << name << "=" << producer.get(name.toUtf8().constData());
-            m_service.pass_property(producer, name.toUtf8().constData());
+        const auto nameUtf8 = name.toUtf8();
+        if (producer.property_exists(nameUtf8.constData())) {
+            LOG_DEBUG() << name << "=" << producer.get(nameUtf8.constData());
+            m_service.pass_property(producer, nameUtf8.constData());
             isChanged = true;
             emit changed(name);
+        } else {
+            const auto altName = name.startsWith(QLatin1String("av."))
+                                     ? name.mid(3)
+                                     : QStringLiteral("av.").append(name);
+            const auto altNameUtf8 = altName.toUtf8();
+            if (producer.property_exists(altNameUtf8.constData())) {
+                LOG_DEBUG() << altName << "=" << producer.get(altNameUtf8.constData());
+                m_service.set_string(nameUtf8.constData(), producer.get(altNameUtf8.constData()));
+                isChanged = true;
+                emit changed(name);
+            }
         }
     }
     if (isChanged)
         emit changed();
 }
+
+/*!
+    \qmlmethod Filter::crop(rect r)
+    \brief Applies a crop rectangle \a r to the filter's producer source.
+*/
 
 void QmlFilter::crop(const QRectF &rect)
 {
@@ -1093,7 +1496,10 @@ void AnalyzeDelegate::updateJob(EncodeJob *job, const QString &results)
 
     // parse the xml
     QFile file(job->xmlPath());
-    file.open(QIODevice::ReadOnly);
+    if (!file.open(QIODevice::ReadOnly)) {
+        LOG_ERROR() << "Failed to open job XML for reading" << job->xmlPath();
+        return;
+    }
     QDomDocument dom(job->xmlPath());
     dom.setContent(&file);
     file.close();
@@ -1136,10 +1542,13 @@ void AnalyzeDelegate::updateJob(EncodeJob *job, const QString &results)
 
     if (isUpdated) {
         // Save the new XML.
-        file.open(QIODevice::WriteOnly);
-        QTextStream textStream(&file);
-        dom.save(textStream, 2);
-        file.close();
+        if (file.open(QIODevice::WriteOnly)) {
+            QTextStream textStream(&file);
+            dom.save(textStream, 2);
+            file.close();
+        } else {
+            LOG_ERROR() << "Failed to open job XML for writing" << job->xmlPath();
+        }
     }
 }
 
@@ -1147,8 +1556,11 @@ void AnalyzeDelegate::onAnalyzeFinished(AbstractJob *job, bool isSuccess)
 {
     QString fileName = job->objectName();
 
-    if (isSuccess) {
-        QString results = resultsFromXml(fileName);
+    QString error;
+    if (isSuccess && job->status() != "canceled") {
+        QString results = resultsFromXml(fileName, error);
+        if (!error.isEmpty())
+            results.clear();
         if (!results.isEmpty()) {
             // look for filters by UUID in each pending export job.
             foreach (AbstractJob *job, JOBS.jobs()) {
@@ -1178,23 +1590,46 @@ void AnalyzeDelegate::onAnalyzeFinished(AbstractJob *job, bool isSuccess)
                     updateFilter(filter, results);
             }
             emit MAIN.filterController()->attachedModel()->changed();
+            job->setProperty("analysisState", "applied");
         }
-    } else if (!job->property("filename").isNull()) {
-        QFile file(job->property("filename").toString());
-        if (file.exists() && file.size() == 0)
-            file.remove();
+    } else {
+        job->setProperty("analysisState", job->status() == "canceled" ? "canceled" : "failed");
+        if (job->status() != "canceled")
+            error = job->failureMessage().isEmpty() ? tr("Filter analysis process failed.")
+                                                    : job->failureMessage();
+        const auto filename = job->property("analysisFilename").isValid()
+                                  ? job->property("analysisFilename").toString()
+                                  : job->property("filename").toString();
+        QFile file(filename);
+        if (!filename.isEmpty() && file.exists() && file.size() == 0 && !file.remove())
+            LOG_WARNING() << "Cannot remove empty analysis output:" << file.errorString();
+    }
+    if (!error.isEmpty()) {
+        job->setProperty("analysisState", "failed");
+        job->setProperty("analysisError", error);
+        job->appendToLog(error);
+        LOG_WARNING() << error;
     }
     QFile::remove(fileName);
     deleteLater();
 }
 
-QString AnalyzeDelegate::resultsFromXml(const QString &fileName)
+QString AnalyzeDelegate::resultsFromXml(const QString &fileName, QString &error)
 {
     // parse the xml
+    error.clear();
     QFile file(fileName);
-    file.open(QIODevice::ReadOnly);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = tr("Cannot read analysis results: %1").arg(file.errorString());
+        return {};
+    }
     QDomDocument dom(fileName);
-    dom.setContent(&file);
+    QString parseError;
+    const bool parsed = dom.setContent(&file, &parseError);
+    if (!parsed) {
+        error = tr("Invalid analysis results XML: %1").arg(parseError);
+        return {};
+    }
     file.close();
 
     QDomNodeList filters = dom.elementsByTagName("filter");
@@ -1214,14 +1649,16 @@ QString AnalyzeDelegate::resultsFromXml(const QString &fileName)
         if (found) {
             for (int j = 0; j < properties.size(); j++) {
                 QDomNode propertyNode = properties.at(j);
-                if (propertyNode.attributes().namedItem("name").toAttr().value() == "results") {
+                if (propertyNode.attributes().namedItem("name").toAttr().value() == "results"
+                    && !propertyNode.toElement().text().isEmpty()) {
                     return propertyNode.toElement().text();
                 }
             }
             break;
         }
     }
-    return QString();
+    error = tr("The analysis job produced no results for this filter.");
+    return {};
 }
 
 void AnalyzeDelegate::updateFilter(Mlt::Filter &filter, const QString &results)

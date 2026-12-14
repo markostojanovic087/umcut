@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -96,6 +96,17 @@ public:
     void getSelectionRange(int *start, int *end);
     int loopStart() const { return m_loopStart; }
     int loopEnd() const { return m_loopEnd; }
+    void setZoomScale(double scale);
+    void removeWithRipplePolicy(int trackIndex,
+                                int clipIndex,
+                                bool ignoreTransition,
+                                bool rippleAllTracks,
+                                bool rippleMarkers);
+    void liftWithRipplePolicy(int trackIndex,
+                              int clipIndex,
+                              bool ignoreTransition,
+                              bool rippleAllTracks,
+                              bool rippleMarkers);
 
 signals:
     void currentTrackChanged();
@@ -136,12 +147,14 @@ public slots:
     int addAudioTrack();
     int addVideoTrack();
     void alignSelectedClips();
+    void showAudioMixingAssistantDialog();
     void onShowFrame(const SharedFrame &frame);
     void onSeeked(int position);
     void append(int trackIndex);
     void remove(int trackIndex, int clipIndex, bool ignoreTransition = false);
     bool mergeClipWithNext(int trackIndex, int clipIndex, bool dryrun);
     void lift(int trackIndex, int clipIndex, bool ignoreTransition = false);
+    bool split(int trackIndex, int clipIndex, int position);
     void removeSelection(bool withCopy = false);
     void liftSelection();
     void incrementCurrentTrack(int by);
@@ -150,14 +163,18 @@ public slots:
     void copy(int trackIndex, int clipIndex);
     void setTrackName(int trackIndex, const QString &value);
     void toggleTrackMute(int trackIndex);
+    void toggleOtherTracksMute(int trackIndex);
     void toggleTrackHidden(int trackIndex);
+    void toggleOtherTracksHidden(int trackIndex);
     void setTrackComposite(int trackIndex, bool composite);
     void setTrackLock(int trackIndex, bool lock);
+    bool setTrackGain(int trackIndex, double gain);
     bool moveClip(int fromTrack, int toTrack, int clipIndex, int position, bool ripple);
     void onClipMoved(int fromTrack, int toTrack, int clipIndex, int position, bool ripple);
     bool trimClipIn(
         int trackIndex, int clipIndex, int oldClipIndex, int delta, bool ripple, bool roll);
     bool trimClipOut(int trackIndex, int clipIndex, int delta, bool ripple, bool roll);
+    bool resizeTransition(int trackIndex, int clipIndex, int delta);
     void insert(int trackIndex, int position = -1, const QString &xml = QString(), bool seek = true);
     void overwrite(int trackIndex,
                    int position = -1,
@@ -221,7 +238,10 @@ private:
     bool blankIsSelected();
     bool nothingIsSelected();
     bool isTransition(int trackIndex, int clipIndex);
+    bool isEmptyTrack(Mlt::Playlist &playlist);
     void emitNonSeekableWarning();
+    void emitClipExtendStatus(int cappedOut, int requestedOut, int currentOut);
+    int limitClipOut(Mlt::Playlist &playlist, int clipIndex, int in, int frameCount, int out);
     void addTrackIfNeeded(int mltTrackIndex, Mlt::Producer *srcTrack);
     void setupActions();
     bool isMultitrackValid() { return m_model.tractor() && !m_model.trackList().empty(); }
@@ -265,6 +285,7 @@ private:
     QMenu *m_clipMenu{nullptr};
     int m_loopStart{-1};
     int m_loopEnd{-1};
+    bool m_pendingClearSelectionIfInvalid{false};
 
 private slots:
     void load(bool force);
@@ -281,6 +302,8 @@ private slots:
     void onClipRightClicked();
     void onNoMoreEmptyTracks(bool isAudio);
     void addGenerator();
+    void addAdjustmentClip();
+    void onBulkUpdateFinished();
 };
 
 #endif // TIMELINEDOCK_H

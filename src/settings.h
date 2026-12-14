@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2024 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,6 +22,7 @@
 #include <QByteArray>
 #include <QKeySequence>
 #include <QObject>
+#include <QRect>
 #include <QSettings>
 #include <QStringList>
 #include <QThread>
@@ -35,6 +36,10 @@ class ShotcutSettings : public QObject
                    NOTIFY timelineShowWaveformsChanged)
     Q_PROPERTY(bool timelineShowThumbnails READ timelineShowThumbnails WRITE
                    setTimelineShowThumbnails NOTIFY timelineShowThumbnailsChanged)
+    Q_PROPERTY(bool timelineRoundedCorners READ timelineRoundedCorners WRITE
+                   setTimelineRoundedCorners NOTIFY timelineRoundedCornersChanged)
+    Q_PROPERTY(bool timelineSyncZoomKeyframes READ timelineSyncZoomKeyframes WRITE
+                   setTimelineSyncZoomKeyframes NOTIFY timelineSyncZoomKeyframesChanged)
     Q_PROPERTY(bool timelineRipple READ timelineRipple WRITE setTimelineRipple NOTIFY
                    timelineRippleChanged)
     Q_PROPERTY(bool timelineRippleAllTracks READ timelineRippleAllTracks WRITE
@@ -52,7 +57,8 @@ class ShotcutSettings : public QObject
                    playlistThumbnailsChanged)
     Q_PROPERTY(QString viewMode READ viewMode WRITE setViewMode NOTIFY viewModeChanged)
     Q_PROPERTY(int playerAudioChannels READ playerAudioChannels NOTIFY playerAudioChannelsChanged)
-    Q_PROPERTY(bool playerGPU READ playerGPU NOTIFY playerGpuChanged)
+    Q_PROPERTY(bool isMovit READ isMovit NOTIFY playerGpuChanged)
+    Q_PROPERTY(bool isVulkan READ isVulkan NOTIFY playerGpuChanged)
     Q_PROPERTY(double audioInDuration READ audioInDuration WRITE setAudioInDuration NOTIFY
                    audioInDurationChanged)
     Q_PROPERTY(double audioOutDuration READ audioOutDuration WRITE setAudioOutDuration NOTIFY
@@ -77,10 +83,20 @@ class ShotcutSettings : public QObject
                    keyframesDragScrubChanged)
     Q_PROPERTY(bool timelineAdjustGain READ timelineAdjustGain WRITE setTimelineAdjustGain NOTIFY
                    timelineAdjustGainChanged)
+    Q_PROPERTY(bool timelineAllowTransitions READ timelineAllowTransitions WRITE
+                   setTimelineAllowTransitions NOTIFY timelineAllowTransitionsChanged)
 
 public:
     static const qsizetype MaxPath{32767};
     enum TimelineScrolling { NoScrolling, CenterPlayhead, PageScrolling, SmoothScrolling };
+    enum ProcessingMode {
+        Native8Cpu,
+        Linear8Cpu,
+        Native10Cpu,
+        Linear10Cpu,
+        Linear10GpuCpu, // Movit
+        LinearVulkan
+    };
 
     static ShotcutSettings &singleton();
     void log();
@@ -118,12 +134,19 @@ public:
     void setWindowState(const QByteArray &);
     QByteArray windowStateDefault() const;
     void setWindowStateDefault(const QByteArray &);
+    int dockLayoutVersion() const;
+    void setDockLayoutVersion(int);
     QString viewMode() const;
     void setViewMode(const QString &viewMode);
     QString exportFrameSuffix() const;
     void setExportFrameSuffix(const QString &suffix);
     bool convertAdvanced() const;
     void setConvertAdvanced(bool);
+    ProcessingMode processingMode();
+    void setProcessingMode(ProcessingMode mode);
+    QString processingModeStr(ProcessingMode mode);
+    ProcessingMode processingModeId(const QString &mode);
+    bool isHdrCompatibleProcessingMode();
 
     // encode
     QString encodePath() const;
@@ -134,10 +157,14 @@ public:
     void setEncodeUseHardware(bool);
     QStringList encodeHardware() const;
     void setEncodeHardware(const QStringList &);
+    bool encodeHardwareDecoder() const;
+    void setEncodeHardwareDecoder(bool);
     bool encodeAdvanced() const;
     void setEncodeAdvanced(bool);
     bool showConvertClipDialog() const;
     void setShowConvertClipDialog(bool);
+    bool showHdrPlayerWarning() const;
+    void setShowHdrPlayerWarning(bool);
     bool encodeParallelProcessing() const;
     void setEncodeParallelProcessing(bool);
 
@@ -148,15 +175,23 @@ public:
     void setPlayerDeinterlacer(const QString &);
     QString playerExternal() const;
     void setPlayerExternal(const QString &);
-    bool playerGPU() const;
-    void setPlayerGPU(bool);
+    bool isMovit() const;
+    bool isVulkan() const;
     bool playerWarnGPU() const;
     QString playerInterpolation() const;
     void setPlayerInterpolation(const QString &);
     bool playerJACK() const;
     void setPlayerJACK(bool);
-    int playerDecklinkGamma() const;
-    void setPlayerDecklinkGamma(int);
+    int playerDecklinkHdrMaxCll() const;
+    void setPlayerDecklinkHdrMaxCll(int);
+    int playerDecklinkHdrMaxFall() const;
+    void setPlayerDecklinkHdrMaxFall(int);
+    int playerDecklinkHdrMasterPreset() const;
+    void setPlayerDecklinkHdrMasterPreset(int);
+    int playerDecklinkHdrMaxLuminance() const;
+    void setPlayerDecklinkHdrMaxLuminance(int);
+    double playerDecklinkHdrMinLuminance() const;
+    void setPlayerDecklinkHdrMinLuminance(double);
     int playerKeyerMode() const;
     void setPlayerKeyerMode(int);
     bool playerMuted() const;
@@ -169,12 +204,15 @@ public:
     void setPlayerRealtime(bool);
     bool playerScrubAudio() const;
     void setPlayerScrubAudio(bool);
-    int playerVolume() const;
-    void setPlayerVolume(int);
+    double playerVolume() const;
+    void setPlayerVolume(double);
     float playerZoom() const;
     void setPlayerZoom(float);
     int playerPreviewScale() const;
     void setPlayerPreviewScale(int);
+    bool playerPreviewHardwareDecoder() const;
+    bool playerPreviewHardwareDecoderIsSet() const;
+    void setPlayerPreviewHardwareDecoder(bool);
     int playerVideoDelayMs() const;
     void setPlayerVideoDelayMs(int);
     double playerJumpSeconds() const;
@@ -183,6 +221,21 @@ public:
     void setPlayerAudioDriver(const QString &s);
     bool playerPauseAfterSeek() const;
     void setPlayerPauseAfterSeek(bool);
+    // Effective value. LinearVulkan forces this off; the saved choice is kept.
+    bool playerOldVideoOutput() const;
+    void setPlayerOldVideoOutput(bool);
+    bool playerHdrPreview() const;
+    void setPlayerHdrPreview(bool);
+    QRect playerHdrPreviewGeometry() const;
+    void setPlayerHdrPreviewGeometry(const QRect &);
+    bool playerHdrPreviewFullScreen() const;
+    void setPlayerHdrPreviewFullScreen(bool);
+    int playerHdrDisplayPeakNits() const;
+    void setPlayerHdrDisplayPeakNits(int);
+    int playerHdrContentPeakNits() const;
+    void setPlayerHdrContentPeakNits(int);
+    bool playerHdrToneMapping() const;
+    void setPlayerHdrToneMapping(bool);
 
     // playlist
     QString playlistThumbnails() const;
@@ -199,6 +252,10 @@ public:
     void setTimelineShowWaveforms(bool);
     bool timelineShowThumbnails() const;
     void setTimelineShowThumbnails(bool);
+    bool timelineRoundedCorners() const;
+    void setTimelineRoundedCorners(bool);
+    bool timelineSyncZoomKeyframes() const;
+    void setTimelineSyncZoomKeyframes(bool);
     bool timelineRipple() const;
     void setTimelineRipple(bool);
     bool timelineRippleAllTracks() const;
@@ -227,10 +284,14 @@ public:
     void setTimelineRectangleSelect(bool);
     bool timelineAdjustGain() const;
     void setTimelineAdjustGain(bool);
+    bool timelineAllowTransitions() const;
+    void setTimelineAllowTransitions(bool);
 
     // filter
     QString filterFavorite(const QString &filterName);
     void setFilterFavorite(const QString &filterName, const QString &value);
+    QStringList addOnFilterServices() const;
+    void setAddOnFilterServices(const QStringList &services);
     double audioInDuration() const;
     void setAudioInDuration(double);
     double audioOutDuration() const;
@@ -262,6 +323,12 @@ public:
     // general continued
     int drawMethod() const;
     void setDrawMethod(int);
+    uint gpuAdapterVendorId() const;
+    void setGpuAdapterVendorId(uint);
+    uint gpuAdapterDeviceId() const;
+    void setGpuAdapterDeviceId(uint);
+    bool safeMode() const;
+    void setSafeMode(bool value);
     bool noUpgrade() const;
     void setNoUpgrade(bool value);
     bool checkUpgradeAutomatic();
@@ -296,14 +363,25 @@ public:
     void setVideoInput(const QString &name);
     QString glaxnimatePath() const;
     void setGlaxnimatePath(const QString &path);
+    void resetGlaxnimatePath();
     bool exportRangeMarkers() const;
     void setExportRangeMarkers(bool);
     int undoLimit() const;
     bool warnLowMemory() const;
     int backupPeriod() const;
     void setBackupPeriod(int i);
+    QDateTime lastBackupDateTime(const QString &filePath) const;
+    void setLastBackupDateTime(const QString &filePath, const QDateTime &dt);
     mlt_time_format timeFormat() const;
     void setTimeFormat(int format);
+    bool askFlatpakWrappers();
+    void setAskFlatpakWrappers(bool b);
+    QString dockerPath() const;
+    void setDockerPath(const QString &path);
+    QString chromiumPath() const;
+    void setChromiumPath(const QString &path);
+    QString screenRecorderPath() const;
+    void setScreenRecorderPath(const QString &path);
 
     // proxy
     bool proxyEnabled() const;
@@ -351,10 +429,26 @@ public:
     QString whisperExe();
     void setWhisperModel(const QString &path);
     QString whisperModel();
+    void setWhisperUseGpu(bool b);
+    bool whisperUseGpu() const;
 
     // Notes
     void setNotesZoom(int zoom);
     int notesZoom() const;
+
+    // Coproducer
+    QString coproducerProvider() const;
+    void setCoproducerProvider(const QString &provider);
+    QString coproducerBaseUrl() const;
+    void setCoproducerBaseUrl(const QString &url);
+    QString coproducerModel() const;
+    void setCoproducerModel(const QString &model);
+    QString coproducerModelPath() const;
+    void setCoproducerModelPath(const QString &path);
+    QString coproducerApiKey() const;
+    void setCoproducerApiKey(const QString &key);
+    QString coproducerMode() const;
+    void setCoproducerMode(const QString &mode);
 
     // Files
     QString filesViewMode() const;
@@ -371,6 +465,18 @@ public:
     bool filesFoldersOpen() const;
     void setFilesFoldersOpen(bool b);
 
+    // Speech (Text-to-Speech dialog)
+    QString speechLanguage() const;
+    void setSpeechLanguage(const QString &code);
+    QString speechVoice() const;
+    void setSpeechVoice(const QString &voiceId);
+    double speechSpeed() const;
+    void setSpeechSpeed(double speed);
+
+    // Color Dialog
+    void saveCustomColors();
+    void restoreCustomColors();
+
 public slots:
     void reset();
 
@@ -380,6 +486,8 @@ signals:
     void timelineDragScrubChanged();
     void timelineShowWaveformsChanged();
     void timelineShowThumbnailsChanged();
+    void timelineRoundedCornersChanged();
+    void timelineSyncZoomKeyframesChanged();
     void timelineRippleChanged();
     void timelineRippleAllTracksChanged();
     void timelineRippleMarkersChanged();
@@ -405,6 +513,7 @@ signals:
     void timeFormatChanged();
     void keyframesDragScrubChanged();
     void timelineAdjustGainChanged();
+    void timelineAllowTransitionsChanged();
 
 private:
     explicit ShotcutSettings();

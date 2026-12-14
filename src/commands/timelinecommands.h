@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -26,6 +26,7 @@
 #include <MltProducer.h>
 #include <MltTransition.h>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QUndoCommand>
 #include <QUuid>
@@ -41,11 +42,16 @@ enum {
     UndoIdFadeOut,
     UndoIdTrimTransitionIn,
     UndoIdTrimTransitionOut,
+    UndoIdResizeTransition,
     UndoIdAddTransitionByTrimIn,
     UndoIdAddTransitionByTrimOut,
     UndoIdUpdate,
     UndoIdMoveClip,
     UndoIdChangeGain,
+    UndoIdChangeTransitionProperty,
+    UndoIdChangeTrackGain,
+    UndoIdChangeDuckThreshold,
+    UndoIdChangeDuckEnabled,
 };
 
 struct ClipPosition
@@ -99,12 +105,29 @@ public:
                   int trackIndex,
                   int position,
                   const QString &xml,
-                  bool seek = true,
+                  bool seek,
+                  bool rippleAllTracks,
+                  bool rippleMarkers,
                   QUndoCommand *parent = 0);
     void redo();
     void undo();
 
 private:
+    struct SplitDest
+    {
+        QString xml;
+        QUuid uuid;
+        int start = -1;
+        int frame_in = -1;
+        int frame_out = -1;
+        int group = -1;
+        bool isValid() const { return !xml.isEmpty(); }
+    };
+
+    bool undoByRemovingInserted();
+    void restoreSplitDest();
+    void snapshotSplitDest();
+
     MultitrackModel &m_model;
     MarkersModel &m_markersModel;
     int m_trackIndex;
@@ -117,6 +140,7 @@ private:
     bool m_rippleMarkers;
     int m_markersShift;
     QVector<QUuid> m_uuids;
+    SplitDest m_splitDest;
 };
 
 class OverwriteCommand : public QUndoCommand
@@ -162,6 +186,8 @@ public:
                   MarkersModel &markersModel,
                   int trackIndex,
                   int clipIndex,
+                  bool rippleAllTracks,
+                  bool rippleMarkers,
                   QUndoCommand *parent = 0);
     void redo();
     void undo();
@@ -221,6 +247,23 @@ private:
     int m_trackIndex;
     QString m_name;
     QString m_oldName;
+};
+
+class ChangeTrackRoleCommand : public QUndoCommand
+{
+public:
+    ChangeTrackRoleCommand(MultitrackModel &model,
+                           int trackIndex,
+                           AudioTrackRole role,
+                           QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+private:
+    MultitrackModel &m_model;
+    int m_trackIndex;
+    AudioTrackRole m_role;
+    AudioTrackRole m_oldRole;
 };
 
 class MergeCommand : public QUndoCommand
@@ -301,6 +344,8 @@ public:
                     int trackDelta,
                     int positionDelta,
                     bool ripple,
+                    bool rippleAllTracks,
+                    bool rippleMarkers,
                     QUndoCommand *parent = 0);
     void addClip(int trackIndex, int clipIndex);
     void redo();
@@ -312,6 +357,12 @@ protected:
 
 private:
     void redoMarkers();
+    QSet<int> trackScope() const;
+    bool undoExplicitMove();
+    bool undoTransitionGrow();
+    void snapshotOverwritten();
+    void captureGeneratedCuts();
+    bool restoreOverwritten();
 
     TimelineDock &m_timeline;
     MultitrackModel &m_model;
@@ -337,16 +388,37 @@ private:
         {}
     };
 
+    // A clip-drag onto a neighboring mix grows it in place; undo is the opposite trim, never an
+    // XML restore (that dangles mix_in/mix_out and crashes the consumer).
+    enum SpecialMove { NoSpecialMove, GrowTransitionOut, GrowTransitionIn };
+
+    // A non-ripple drop deletes/splits the dest clips it lands on; snapshot them so undo can put
+    // them back without rebuilding the whole track.
+    struct Overwritten
+    {
+        int trackIndex = -1;
+        int start = 0;
+        int frame_in = -1;
+        int frame_out = -1;
+        int group = -1;
+        QUuid uuid;
+        QString xml;
+    };
+
     int m_trackDelta;
     int m_positionDelta;
     bool m_ripple;
     bool m_rippleAllTracks;
     bool m_rippleMarkers;
-    UndoHelper m_undoHelper;
+    UndoHelper m_undoHelper;      // captures the before-snapshot for the whole-track undo fallback
     QMultiMap<int, Info> m_clips; // ordered by position
+    SpecialMove m_specialMove = NoSpecialMove;
+    QList<Overwritten> m_overwritten;
+    QSet<QUuid> m_generatedCuts;
     bool m_redo;
     int m_earliestStart;
     QList<Markers::Marker> m_markers;
+    int m_markersModified;
 };
 
 class TrimCommand : public QUndoCommand
@@ -355,7 +427,12 @@ public:
     explicit TrimCommand(QUndoCommand *parent = 0)
         : QUndoCommand(parent)
     {}
-    void setUndoHelper(UndoHelper *helper) { m_undoHelper.reset(helper); }
+    void setUndoHelper(UndoHelper *helper)
+    {
+        m_undoHelper.reset(helper);
+        if (m_undoHelper)
+            m_undoHelper->setText(text());
+    }
 
 protected:
     QScopedPointer<UndoHelper> m_undoHelper;
@@ -370,6 +447,8 @@ public:
                       int clipIndex,
                       int delta,
                       bool ripple,
+                      bool rippleAllTracks,
+                      bool rippleMarkers,
                       bool redo = true,
                       QUndoCommand *parent = 0);
     void redo();
@@ -403,6 +482,8 @@ public:
                        int clipIndex,
                        int delta,
                        bool ripple,
+                       bool rippleAllTracks,
+                       bool rippleMarkers,
                        bool redo = true,
                        QUndoCommand *parent = 0);
     void redo();
@@ -522,6 +603,35 @@ private:
     QList<Markers::Marker> m_markers;
 };
 
+class CreateTransitionCommand : public QUndoCommand
+{
+public:
+    CreateTransitionCommand(MultitrackModel &model,
+                            int trackIndex,
+                            int leftIndex,
+                            int rightIndex,
+                            int duration,
+                            bool preserve,
+                            bool ripple,
+                            bool rippleAllTracks,
+                            QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+    int transitionIndex() const { return m_transitionIndex; }
+
+private:
+    MultitrackModel &m_model;
+    int m_trackIndex;
+    int m_leftIndex;
+    int m_rightIndex;
+    int m_duration;
+    bool m_preserve;
+    bool m_ripple;
+    bool m_rippleAllTracks;
+    int m_transitionIndex = -1;
+    UndoHelper m_undoHelper;
+};
+
 class TrimTransitionInCommand : public TrimCommand
 {
 public:
@@ -569,6 +679,30 @@ private:
     int m_clipIndex;
     int m_delta;
     bool m_notify;
+    bool m_redo;
+};
+
+class ResizeTransitionCommand : public TrimCommand
+{
+public:
+    ResizeTransitionCommand(MultitrackModel &model,
+                            int trackIndex,
+                            int transitionIndex,
+                            int delta,
+                            bool redo = true,
+                            QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+protected:
+    int id() const { return UndoIdResizeTransition; }
+    bool mergeWith(const QUndoCommand *other);
+
+private:
+    MultitrackModel &m_model;
+    int m_trackIndex;
+    int m_transitionIndex;
+    int m_delta;
     bool m_redo;
 };
 
@@ -754,6 +888,65 @@ private:
     QString m_oldMode;
 };
 
+class ChangeTransitionPropertyCommand : public QObject, public QUndoCommand
+{
+    Q_OBJECT
+public:
+    ChangeTransitionPropertyCommand(int trackIndex,
+                                    const QString &propertyName,
+                                    double value,
+                                    const QString &text,
+                                    bool mergeable = true,
+                                    QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+protected:
+    int id() const { return UndoIdChangeTransitionProperty; }
+    bool mergeWith(const QUndoCommand *other);
+
+signals:
+    void valueChanged(double value);
+
+private:
+    int m_trackIndex;
+    QString m_propertyName;
+    double m_newValue;
+    double m_oldValue;
+    bool m_mergeable;
+};
+
+// Updates the shadow (user-intended) threshold and, when ducking is enabled, the real
+// threshold together as a single mergeable undo step.
+class ChangeDuckThresholdCommand : public QObject, public QUndoCommand
+{
+    Q_OBJECT
+public:
+    ChangeDuckThresholdCommand(int trackIndex,
+                               double value,
+                               bool enabled,
+                               const QString &text = QString(),
+                               bool isToggle = false,
+                               QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+protected:
+    int id() const { return m_isToggle ? UndoIdChangeDuckEnabled : UndoIdChangeDuckThreshold; }
+    bool mergeWith(const QUndoCommand *other);
+
+signals:
+    void valueChanged(double value);
+
+private:
+    int m_trackIndex;
+    bool m_enabled;
+    bool m_isToggle;
+    double m_newValue;
+    double m_oldValue;
+    double m_oldRealValue;
+};
+
 class UpdateCommand : public QUndoCommand
 {
 public:
@@ -764,7 +957,7 @@ public:
                   QUndoCommand *parent = 0);
     void setXmlAfter(const QString &xml);
     void setPosition(int trackIndex, int clipIndex, int position);
-    void setRippleAllTracks(bool);
+    void setRipple(bool ripple, bool rippleAllTracks);
     int trackIndex() const { return m_trackIndex; }
     int clipIndex() const { return m_clipIndex; }
     int position() const { return m_position; }
@@ -781,6 +974,7 @@ private:
     UndoHelper m_undoHelper;
     bool m_ripple;
     bool m_rippleAllTracks;
+    QUuid m_uuid;
 };
 
 class DetachAudioCommand : public QUndoCommand
@@ -883,6 +1077,27 @@ private:
     MultitrackModel &m_model;
     int m_trackIndex;
     int m_clipIndex;
+    double m_gain;
+    double m_previous;
+};
+
+class ChangeTrackGainCommand : public QUndoCommand
+{
+public:
+    ChangeTrackGainCommand(MultitrackModel &model,
+                           int trackIndex,
+                           double gain,
+                           QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+protected:
+    int id() const { return UndoIdChangeTrackGain; }
+    bool mergeWith(const QUndoCommand *other);
+
+private:
+    MultitrackModel &m_model;
+    int m_trackIndex;
     double m_gain;
     double m_previous;
 };

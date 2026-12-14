@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -54,36 +54,82 @@ static int sortOrder(const QmlMetadata *meta)
     return 2;
 }
 
-static int normalFilterCount(Mlt::Producer *producer)
+static int userFilterMltIndex(Mlt::Producer *producer, int userRow)
 {
-    int count = 0;
-    if (producer && producer->is_valid()) {
-        for (int i = 0; i < producer->filter_count(); i++) {
-            Mlt::Filter *filter = producer->filter(i);
-            if (filter->is_valid()
-                && (filter->get_int("_loader") || filter->get_int(kShotcutHiddenProperty))) {
-                count++;
-            } else {
-                i = producer->filter_count();
-            }
-            delete filter;
+    // Hidden filters (for example the track audio-level meter) are not user
+    // filters and may sit between them. Model rows follow user filters only.
+    if (userRow < 0 || !producer || !producer->is_valid())
+        return -1;
+    int seen = 0;
+    for (int i = 0; i < producer->filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(producer->filter(i));
+        if (Util::isUserFilter(filter.data())) {
+            if (seen == userRow)
+                return i;
+            ++seen;
         }
     }
-    return count;
+    return -1;
 }
 
-static int normalLinkCount(Mlt::Producer *producer)
+// Where a new filter for this user-row belongs. An existing row is that
+// filter's index. Appending goes after the last user filter, which is the
+// first hidden post filter when no user filter follows it.
+static int userFilterInsertIndex(Mlt::Producer *producer, int userRow)
+{
+    if (userRow < 0 || !producer || !producer->is_valid())
+        return -1;
+    int seen = 0;
+    int lastUser = -1;
+    for (int i = 0; i < producer->filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(producer->filter(i));
+        if (!Util::isUserFilter(filter.data()))
+            continue;
+        if (seen == userRow)
+            return i;
+        lastUser = i;
+        ++seen;
+    }
+    if (lastUser >= 0)
+        return lastUser + 1;
+    for (int i = 0; i < producer->filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(producer->filter(i));
+        if (Util::isPostUserFilter(filter.data()))
+            return i;
+    }
+    return producer->filter_count();
+}
+
+static bool isTrackVolumeFilterService(Mlt::Filter *filter)
+{
+    return filter && filter->is_valid() && filter->get(kShotcutTrackVolumeProperty);
+}
+
+static int firstUserLinkIndex(Mlt::Producer *producer)
+{
+    if (producer && producer->is_valid() && producer->type() == mlt_service_chain_type) {
+        Mlt::Chain chain(*producer);
+        for (int i = 0; i < chain.link_count(); i++) {
+            Mlt::Link *link = chain.link(i);
+            bool userLink = Util::isUserLink(link);
+            delete link;
+            if (userLink)
+                return i;
+        }
+        return chain.link_count();
+    }
+    return 0;
+}
+
+static int userLinkCount(Mlt::Producer *producer)
 {
     int count = 0;
     if (producer && producer->is_valid() && producer->type() == mlt_service_chain_type) {
         Mlt::Chain chain(*producer);
         for (int i = 0; i < chain.link_count(); i++) {
             Mlt::Link *link = chain.link(i);
-            if (link->is_valid() && link->get_int("_loader")) {
+            if (Util::isUserLink(link))
                 count++;
-            } else {
-                i = chain.link_count();
-            }
             delete link;
         }
     }
@@ -95,17 +141,13 @@ static int mltFilterIndex(Mlt::Producer *producer, int row)
     if (row >= 0 && producer && producer->is_valid()) {
         int linkCount = 0;
         if (producer->type() == mlt_service_chain_type) {
-            Mlt::Chain chain(*producer);
-            linkCount = chain.link_count() - normalLinkCount(producer);
+            linkCount = userLinkCount(producer);
             if (row < linkCount) {
                 // This row refers to an MLT link, not a filter
                 return -1;
             }
         }
-        int mltIndex = normalFilterCount(producer) + row - linkCount;
-        if (mltIndex >= 0 && mltIndex < producer->filter_count()) {
-            return mltIndex;
-        }
+        return userFilterMltIndex(producer, row - linkCount);
     }
     return -1;
 }
@@ -113,14 +155,33 @@ static int mltFilterIndex(Mlt::Producer *producer, int row)
 static int mltLinkIndex(Mlt::Producer *producer, int row)
 {
     if (row >= 0 && producer && producer->is_valid() && producer->type() == mlt_service_chain_type) {
-        Mlt::Chain chain(*producer);
-        int mltIndex = normalLinkCount(producer) + row;
-        if (mltIndex >= 0 && mltIndex < chain.link_count()) {
+        int mltIndex = firstUserLinkIndex(producer) + row;
+        if (row >= 0 && row < userLinkCount(producer) && mltIndex >= 0) {
             return mltIndex;
         }
     }
     return -1;
 }
+
+/*!
+    \qmltype AttachedFiltersModel
+    \inqmlmodule org.shotcut.qml
+    \brief A list model of filters attached to the currently selected clip or track.
+
+    \c AttachedFiltersModel is available as the \c attachedfiltersmodel context property
+    in the Filters dock. Each row represents one attached filter service.
+*/
+
+/*!
+    \qmlsignal AttachedFiltersModel::changed()
+    \brief Emitted when any filter in the list is added, removed, reordered, or toggled.
+*/
+
+/*!
+    \qmlsignal AttachedFiltersModel::duplicateAddFailed(int index)
+    \brief Emitted when adding a filter would create a duplicate that is not allowed.
+    \a index is the row of the conflicting filter.
+*/
 
 AttachedFiltersModel::AttachedFiltersModel(QObject *parent)
     : QAbstractListModel(parent)
@@ -160,6 +221,11 @@ void AttachedFiltersModel::setProducer(Mlt::Producer *producer)
     }
 }
 
+/*!
+    \qmlproperty string AttachedFiltersModel::producerTitle
+    \brief The display name of the producer (clip or track) the filters are attached to.
+*/
+
 QString AttachedFiltersModel::producerTitle() const
 {
     if (m_producer)
@@ -168,11 +234,21 @@ QString AttachedFiltersModel::producerTitle() const
         return QString();
 }
 
+/*!
+    \qmlproperty bool AttachedFiltersModel::isProducerSelected
+    \brief \c true when a producer is currently selected and filters can be inspected.
+*/
+
 bool AttachedFiltersModel::isProducerSelected() const
 {
     return !m_producer.isNull() && m_producer->is_valid() && !m_producer->is_blank()
            && MLT.isSeekable(m_producer.get());
 }
+
+/*!
+    \qmlproperty bool AttachedFiltersModel::supportsLinks
+    \brief \c true when the current producer supports \b Time filters (i.e. MLT link chains).
+*/
 
 bool AttachedFiltersModel::supportsLinks() const
 {
@@ -196,6 +272,25 @@ QString AttachedFiltersModel::name(int row) const
         }
     }
     return name;
+}
+
+bool AttachedFiltersModel::isTrackVolumeFilter(int row) const
+{
+    if (row < 0 || !m_producer || !m_producer->is_valid())
+        return false;
+
+    const int mltIndex = mltFilterIndex(m_producer.data(), row);
+    QScopedPointer<Mlt::Filter> filter(mltIndex >= 0 ? m_producer->filter(mltIndex) : nullptr);
+    return filter.data() && isTrackVolumeFilterService(filter.data());
+}
+
+int AttachedFiltersModel::trackVolumeFilterIndex() const
+{
+    for (int row = 0; row < m_metaList.count(); row++) {
+        if (isTrackVolumeFilter(row))
+            return row;
+    }
+    return -1;
 }
 
 int AttachedFiltersModel::rowCount(const QModelIndex &) const
@@ -232,10 +327,10 @@ QVariant AttachedFiltersModel::data(const QModelIndex &index, int role) const
     case TypeDisplayRole: {
         QVariant result;
         const QmlMetadata *meta = m_metaList[index.row()];
-        if (meta && meta->isAudio()) {
+        if (meta && meta->type() == QmlMetadata::Link) {
+            result = tr("Preprocess");
+        } else if (meta && meta->isAudio()) {
             result = tr("Audio");
-        } else if (meta && meta->type() == QmlMetadata::Link) {
-            result = tr("Time");
         } else if (meta && meta->needsGPU()) {
             result = tr("GPU");
         } else {
@@ -266,8 +361,11 @@ bool AttachedFiltersModel::setData(const QModelIndex &index, const QVariant &, i
         if (isSourceClip()) {
             doSetDisabled(*m_producer.data(), index.row(), !disabled);
         } else {
-            MAIN.undoStack()->push(
-                new Filter::DisableCommand(*this, name(index.row()), index.row(), !disabled));
+            MAIN.undoStack()->push(new Filter::DisableCommand(*this,
+                                                              *m_producer,
+                                                              name(index.row()),
+                                                              index.row(),
+                                                              !disabled));
         }
     } else {
         LOG_ERROR() << "Invalid filter index" << index.row();
@@ -351,7 +449,10 @@ bool AttachedFiltersModel::insertRows(int row, int, const QModelIndex &)
 
 bool AttachedFiltersModel::removeRows(int row, int, const QModelIndex &parent)
 {
-    if (m_producer && m_producer->is_valid() && m_dropRow >= 0 && row != m_dropRow) {
+    if (!m_producer || !m_producer->is_valid())
+        return false;
+
+    if (m_dropRow >= 0 && row != m_dropRow) {
         bool result = moveRows(parent, row, 1, parent, m_dropRow);
         m_dropRow = -1;
         return result;
@@ -374,11 +475,23 @@ bool AttachedFiltersModel::moveRows(const QModelIndex &sourceParent,
         return false;
     }
 
+    int mltSourceIndex = mltFilterIndex(m_producer.data(), sourceRow);
+    QScopedPointer<Mlt::Filter> sourceFilter(
+        mltSourceIndex >= 0 ? m_producer->filter(mltSourceIndex) : nullptr);
+    if (sourceFilter.data() && isTrackVolumeFilterService(sourceFilter.data()))
+        return false;
+
+    int mltDestinationIndex = mltFilterIndex(m_producer.data(), destinationRow);
+    QScopedPointer<Mlt::Filter> destinationFilter(
+        mltDestinationIndex >= 0 ? m_producer->filter(mltDestinationIndex) : nullptr);
+    if (destinationFilter.data() && isTrackVolumeFilterService(destinationFilter.data()))
+        return false;
+
     if (isSourceClip()) {
         doMoveService(*m_producer, sourceRow, destinationRow);
     } else {
         MAIN.undoStack()->push(
-            new Filter::MoveCommand(*this, name(sourceRow), sourceRow, destinationRow));
+            new Filter::MoveCommand(*this, *m_producer, name(sourceRow), sourceRow, destinationRow));
     }
 
     return true;
@@ -440,6 +553,12 @@ void AttachedFiltersModel::doMoveService(Mlt::Producer &producer, int fromRow, i
     }
 }
 
+/*!
+    \qmlmethod int AttachedFiltersModel::add(Metadata meta)
+    \brief Adds the filter described by \a meta to the attached filters list.
+    Returns the row index of the newly added filter.
+*/
+
 int AttachedFiltersModel::add(QmlMetadata *meta)
 {
     int insertRow = -1;
@@ -478,7 +597,7 @@ int AttachedFiltersModel::add(QmlMetadata *meta)
                 doAddService(*m_producer, filter, insertRow);
             } else {
                 MAIN.undoStack()->push(
-                    new Filter::AddCommand(*this, meta->name(), filter, insertRow));
+                    new Filter::AddCommand(*this, *m_producer, meta->name(), filter, insertRow));
             }
         }
     } break;
@@ -509,7 +628,8 @@ int AttachedFiltersModel::add(QmlMetadata *meta)
             if (isSourceClip()) {
                 doAddService(*m_producer, link, insertRow);
             } else {
-                MAIN.undoStack()->push(new Filter::AddCommand(*this, meta->name(), link, insertRow));
+                MAIN.undoStack()->push(
+                    new Filter::AddCommand(*this, *m_producer, meta->name(), link, insertRow));
             }
         }
     } break;
@@ -522,8 +642,7 @@ int AttachedFiltersModel::add(QmlMetadata *meta)
         int adjustFrom = m_producer->filter_count();
         for (int i = 0; i < filterSetProducer.filter_count(); i++) {
             Mlt::Filter *filter = filterSetProducer.filter(i);
-            if (filter->is_valid() && !filter->get_int("_loader")
-                && !filter->get_int(kShotcutHiddenProperty)) {
+            if (Util::isUserFilter(filter)) {
                 QmlMetadata *tmpMeta = MAIN.filterController()->metadataForService(filter);
                 insertRow = findInsertRow(tmpMeta);
                 if (!meta->objectName().isEmpty())
@@ -541,8 +660,12 @@ int AttachedFiltersModel::add(QmlMetadata *meta)
                     if (i == filterSetProducer.filter_count() - 1) {
                         type = Filter::AddCommand::AddSetLast;
                     }
-                    MAIN.undoStack()->push(
-                        new Filter::AddCommand(*this, meta->name(), *filter, insertRow, type));
+                    MAIN.undoStack()->push(new Filter::AddCommand(*this,
+                                                                  *m_producer,
+                                                                  meta->name(),
+                                                                  *filter,
+                                                                  insertRow,
+                                                                  type));
                 }
             }
             delete filter;
@@ -589,7 +712,8 @@ int AttachedFiltersModel::addService(Mlt::Service *service)
         if (isSourceClip()) {
             doAddService(*m_producer, filter, insertRow);
         } else {
-            MAIN.undoStack()->push(new Filter::AddCommand(*this, meta->name(), filter, insertRow));
+            MAIN.undoStack()->push(
+                new Filter::AddCommand(*this, *m_producer, meta->name(), filter, insertRow));
         }
     }
     return insertRow;
@@ -607,11 +731,9 @@ void AttachedFiltersModel::doAddService(Mlt::Producer &producer, Mlt::Service &s
     case mlt_service_filter_type: {
         int linkRows = 0;
         if (producer.type() == mlt_service_chain_type) {
-            Mlt::Chain chain(producer);
-            linkRows = chain.link_count() - normalLinkCount(&producer);
+            linkRows = userLinkCount(&producer);
         }
-        int normFilterCount = normalFilterCount(&producer);
-        int mltIndex = normFilterCount + row - linkRows;
+        int mltIndex = userFilterInsertIndex(&producer, row - linkRows);
         if (mltIndex < 0) {
             LOG_ERROR() << "Invalid MLT index" << row;
             return;
@@ -640,8 +762,7 @@ void AttachedFiltersModel::doAddService(Mlt::Producer &producer, Mlt::Service &s
             return;
         }
         Mlt::Chain chain(producer);
-        int normLinkCount = normalLinkCount(&producer);
-        int mltIndex = normLinkCount + row;
+        int mltIndex = firstUserLinkIndex(&producer) + row;
         Mlt::Link link(service);
         if (isProducerLoaded(producer)) {
             beginInsertRows(QModelIndex(), row, row);
@@ -667,25 +788,32 @@ void AttachedFiltersModel::doAddService(Mlt::Producer &producer, Mlt::Service &s
     emit addedOrRemoved(&producer);
 }
 
+/*!
+    \qmlmethod void AttachedFiltersModel::remove(int row)
+    \brief Removes the filter at \a row from the attached filters list.
+*/
+
 void AttachedFiltersModel::remove(int row)
 {
     LOG_DEBUG() << row;
+    if (row < 0 || row >= m_metaList.count())
+        return;
+
+    int mltIndex = mltFilterIndex(m_producer.get(), row);
     if (isSourceClip()) {
         doRemoveService(*m_producer, row);
     } else {
-        int mltIndex = mltLinkIndex(m_producer.get(), row);
-        if (mltIndex >= 0) {
+        int linkIndex = mltLinkIndex(m_producer.get(), row);
+        if (linkIndex >= 0) {
             Mlt::Chain chain(*(m_producer.get()));
-            Mlt::Link *link = chain.link(mltIndex);
-            MAIN.undoStack()->push(new Filter::RemoveCommand(*this, name(row), *link, row));
+            Mlt::Link *link = chain.link(linkIndex);
+            MAIN.undoStack()->push(
+                new Filter::RemoveCommand(*this, *m_producer, name(row), *link, row));
             delete link;
-        } else {
-            mltIndex = mltFilterIndex(m_producer.get(), row);
-            if (mltIndex >= 0) {
-                Mlt::Filter *filter = m_producer->filter(mltIndex);
-                MAIN.undoStack()->push(new Filter::RemoveCommand(*this, name(row), *filter, row));
-                delete filter;
-            }
+        } else if (mltIndex >= 0) {
+            QScopedPointer<Mlt::Filter> removeFilter(m_producer->filter(mltIndex));
+            MAIN.undoStack()->push(
+                new Filter::RemoveCommand(*this, *m_producer, name(row), *removeFilter, row));
         }
     }
 }
@@ -730,14 +858,31 @@ void AttachedFiltersModel::doRemoveService(Mlt::Producer &producer, int row)
     emit addedOrRemoved(&producer);
 }
 
+/*!
+    \qmlmethod bool AttachedFiltersModel::move(int fromRow, int toRow)
+    \brief Moves the filter from \a fromRow to \a toRow.
+    Returns \c true on success.
+*/
+
 bool AttachedFiltersModel::move(int fromRow, int toRow)
 {
     QModelIndex parent = QModelIndex();
-    if (fromRow < 0 || toRow < 0) {
+    if (fromRow < 0 || toRow < 0 || fromRow >= m_metaList.count() || toRow >= m_metaList.count()) {
         return false;
     }
+
+    int mltIndex = mltFilterIndex(m_producer.get(), fromRow);
+    QScopedPointer<Mlt::Filter> filter(mltIndex >= 0 ? m_producer->filter(mltIndex) : nullptr);
+    if (filter.data() && isTrackVolumeFilterService(filter.data()))
+        return false;
+
     return moveRows(parent, fromRow, 1, parent, toRow);
 }
+
+/*!
+    \qmlmethod void AttachedFiltersModel::pasteFilters()
+    \brief Pastes any filters stored on the clipboard onto the current producer.
+*/
 
 void AttachedFiltersModel::pasteFilters()
 {
@@ -773,7 +918,7 @@ void AttachedFiltersModel::reset(Mlt::Producer *producer)
             for (int i = 0; i < count; i++) {
                 Mlt::Link *link = chain.link(i);
                 if (link && link->is_valid()) {
-                    if (!link->get_int("_loader")) {
+                    if (Util::isUserLink(link)) {
                         QmlMetadata *newMeta = MAIN.filterController()->metadataForService(link);
                         m_metaList.append(newMeta);
                     }
@@ -783,13 +928,11 @@ void AttachedFiltersModel::reset(Mlt::Producer *producer)
         }
         count = m_producer->filter_count();
         for (int i = 0; i < count; i++) {
-            Mlt::Filter *filter = m_producer->filter(i);
-            if (filter && filter->is_valid() && !filter->get_int("_loader")
-                && !filter->get_int(kShotcutHiddenProperty)) {
-                QmlMetadata *newMeta = MAIN.filterController()->metadataForService(filter);
+            QScopedPointer<Mlt::Filter> filter(m_producer->filter(i));
+            if (Util::isUserFilter(filter.data())) {
+                QmlMetadata *newMeta = MAIN.filterController()->metadataForService(filter.data());
                 m_metaList.append(newMeta);
             }
-            delete filter;
         }
     }
 
@@ -831,10 +974,29 @@ Mlt::Producer AttachedFiltersModel::getFilterSetProducer(QmlMetadata *meta)
 
 int AttachedFiltersModel::findInsertRow(QmlMetadata *meta)
 {
+    return findInsertRow(*m_producer, meta);
+}
+
+int AttachedFiltersModel::serviceCount(Mlt::Producer &producer) const
+{
+    int count = userLinkCount(&producer);
+    for (int i = 0; i < producer.filter_count(); ++i) {
+        QScopedPointer<Mlt::Filter> filter(producer.filter(i));
+        if (Util::isUserFilter(filter.data()))
+            ++count;
+    }
+    return count;
+}
+
+int AttachedFiltersModel::findInsertRow(Mlt::Producer &producer, QmlMetadata *meta)
+{
     // Put the filter after the last filter that is less than or equal in sort order.
     int insertRow = 0;
-    for (int i = m_metaList.count() - 1; i >= 0; i--) {
-        if (sortOrder(m_metaList[i]) <= sortOrder(meta)) {
+    for (int i = serviceCount(producer) - 1; i >= 0; i--) {
+        auto service = doGetService(producer, i);
+        if (service.get(kShotcutTrackVolumeProperty))
+            continue;
+        if (sortOrder(MAIN.filterController()->metadataForService(&service)) <= sortOrder(meta)) {
             insertRow = i + 1;
             break;
         }

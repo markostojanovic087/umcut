@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -83,13 +83,19 @@ static const QSet<QString> kImageExtensions{
     QLatin1String("gif"),
     QLatin1String("tga"),
 };
-static const QSet<QString> kOtherExtensions{
-    QLatin1String("mlt"),   QLatin1String("xml"), QLatin1String("txt"),      QLatin1String("pdf"),
-    QLatin1String("doc"),   QLatin1String("gpx"), QLatin1String("rawr"),     QLatin1String("stab"),
-    QLatin1String("srt"),   QLatin1String("so"),  QLatin1String("dll"),      QLatin1String("exe"),
-    QLatin1String("zip"),   QLatin1String("edl"), QLatin1String("kdenlive"), QLatin1String("osp"),
-    QLatin1String("blend"), QLatin1String("swf"), QLatin1String("cube"),     QLatin1String("json"),
-};
+static const QSet<QString> kOtherExtensions{QLatin1String("mlt"),      QLatin1String("xml"),
+                                            QLatin1String("txt"),      QLatin1String("pdf"),
+                                            QLatin1String("doc"),      QLatin1String("gpx"),
+                                            QLatin1String("rawr"),     QLatin1String("stab"),
+                                            QLatin1String("srt"),      QLatin1String("so"),
+                                            QLatin1String("dll"),      QLatin1String("exe"),
+                                            QLatin1String("zip"),      QLatin1String("edl"),
+                                            QLatin1String("kdenlive"), QLatin1String("osp"),
+                                            QLatin1String("blend"),    QLatin1String("swf"),
+                                            QLatin1String("cube"),     QLatin1String("json"),
+                                            QLatin1String("lottie"),   QLatin1String("riv"),
+                                            QLatin1String("tgs"),      QLatin1String("avd"),
+                                            QLatin1String("aep"),      QLatin1String("lot")};
 static const QSet<QString> kVideoExtensions{
     QLatin1String("mp4"),
     QLatin1String("m4v"),
@@ -496,7 +502,9 @@ FilesDock::FilesDock(QWidget *parent)
 {
     LOG_DEBUG() << "begin";
     ui->setupUi(this);
-    toggleViewAction()->setIcon(windowIcon());
+    QIcon icon = QIcon::fromTheme("system-file-manager",
+                                  QIcon(":/icons/oxygen/32x32/apps/system-file-manager.png"));
+    toggleViewAction()->setIcon(icon);
 
     const auto ls = QStandardPaths::standardLocations(QStandardPaths::HomeLocation);
     ui->locationsCombo->addItem(tr("Home", "The user's home folder in the file system"), ls.first());
@@ -846,6 +854,7 @@ void FilesDock::setupActions()
     });
     Actions.add("filesOpenDefaultAction", action);
 
+#ifdef EXTERNAL_LAUNCHERS
     action = new QAction(tr("Other..."), this);
     action->setEnabled(false);
     connect(m_selectionModel, &QItemSelectionModel::selectionChanged, action, [=]() {
@@ -861,6 +870,7 @@ void FilesDock::setupActions()
     });
     connect(action, &QAction::triggered, this, &FilesDock::onOpenOtherRemove);
     Actions.add("filesOpenWithRemoveAction", action);
+#endif
 
     action = new QAction(tr("Show In File Manager"), this);
     connect(action, &QAction::triggered, this, [=]() {
@@ -1028,6 +1038,7 @@ void FilesDock::addOpenWithMenu(QMenu *menu)
 {
     auto subMenu = menu->addMenu(tr("Open With"));
     subMenu->addAction(Actions["filesOpenDefaultAction"]);
+#ifdef EXTERNAL_LAUNCHERS
     subMenu->addSeparator();
     // custom options
     auto programs = Settings.filesOpenOther(firstSelectedMediaType());
@@ -1035,7 +1046,7 @@ void FilesDock::addOpenWithMenu(QMenu *menu)
         auto action = subMenu->addAction(QFileInfo(program).baseName(), this, [=]() {
             const auto filePath = firstSelectedFilePath();
             LOG_DEBUG() << program << filePath;
-            QProcess::startDetached(program, {QDir::toNativeSeparators(filePath)});
+            Util::startDetached(program, {QDir::toNativeSeparators(filePath)});
         });
         action->setObjectName(program);
     }
@@ -1043,6 +1054,7 @@ void FilesDock::addOpenWithMenu(QMenu *menu)
     // custom options actions
     subMenu->addAction(Actions["filesOpenWithOtherAction"]);
     subMenu->addAction(Actions["filesOpenWithRemoveAction"]);
+#endif
 }
 
 QString FilesDock::firstSelectedFilePath()
@@ -1094,7 +1106,7 @@ void FilesDock::openClip(const QString &filePath)
 #else
     const auto scheme = QLatin1String("file://");
 #endif
-    QDesktopServices::openUrl({scheme + filePath, QUrl::TolerantMode});
+    Util::openUrl({scheme + filePath, QUrl::TolerantMode});
 }
 
 void FilesDock::onOpenActionTriggered()
@@ -1274,22 +1286,9 @@ void FilesDock::onOpenOtherAdd()
     if (filePath.isEmpty())
         return;
 
-    QString dir("/usr/bin");
-    QString filter;
-#if defined(Q_OS_WIN)
-    dir = QStringLiteral("C:/Program Files");
-    filter = tr("Executable Files (*.exe);;All Files (*)");
-#elif defined(Q_OS_MAC)
-    dir = QStringLiteral("/Applications");
-#endif
-    const auto program = QFileDialog::getOpenFileName(MAIN.window(),
-                                                      tr("Choose Executable"),
-                                                      dir,
-                                                      filter,
-                                                      nullptr,
-                                                      Util::getFileDialogOptions());
+    const auto program = Util::getExecutable(&MAIN);
     if (!program.isEmpty()) {
-        if (QProcess::startDetached(program, {QDir::toNativeSeparators(filePath)})) {
+        if (Util::startDetached(program, {QDir::toNativeSeparators(filePath)})) {
             Settings.setFilesOpenOther(firstSelectedMediaType(), program);
         }
     }

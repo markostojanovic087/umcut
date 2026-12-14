@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -38,6 +38,7 @@
 #include "widgets/playlistlistview.h"
 #include "widgets/playlisttable.h"
 
+#include <algorithm>
 #include <set>
 #include <QActionGroup>
 #include <QClipboard>
@@ -335,7 +336,9 @@ PlaylistDock::PlaylistDock(QWidget *parent)
 {
     LOG_DEBUG() << "begin";
     ui->setupUi(this);
-    toggleViewAction()->setIcon(windowIcon());
+    QIcon icon = QIcon::fromTheme("view-media-playlist",
+                                  QIcon(":/icons/oxygen/32x32/actions/view-media-playlist.png"));
+    toggleViewAction()->setIcon(icon);
 
     m_proxyModel = new PlaylistProxyModel(this);
     m_proxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
@@ -408,6 +411,7 @@ PlaylistDock::PlaylistDock(QWidget *parent)
     m_mainMenu->addAction(Actions["playlistSetFileDateAction"]);
     m_mainMenu->addAction(Actions["playlistAddFilesAction"]);
     m_mainMenu->addAction(Actions["playlistAppendCutAction"]);
+    m_mainMenu->addAction(Actions["playlistLogEventAction"]);
     m_mainMenu->addSeparator();
     QMenu *selectMenu = m_mainMenu->addMenu(tr("Select"));
     selectMenu->addAction(Actions["playlistSelectAllAction"]);
@@ -548,6 +552,7 @@ PlaylistDock::PlaylistDock(QWidget *parent)
     connect(&m_model, SIGNAL(created()), this, SLOT(onPlaylistCreated()));
     connect(&m_model, SIGNAL(loaded()), this, SLOT(onPlaylistLoaded()));
     connect(&m_model, SIGNAL(modified()), this, SLOT(onPlaylistModified()));
+    connect(&m_model, &QAbstractItemModel::dataChanged, this, &PlaylistDock::onItemUpdated);
     connect(&m_model,
             SIGNAL(dropped(const QMimeData *, int)),
             this,
@@ -690,6 +695,10 @@ void PlaylistDock::setupActions()
     action = new QAction(tr("GoTo"), this);
     action->setToolTip(tr("Go to the start of this clip in the Project player"));
     action->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Return));
+    action->setEnabled(false);
+    connect(this, &PlaylistDock::selectionChanged, action, [=]() {
+        action->setEnabled(m_view->currentIndex().isValid() && m_model.playlist());
+    });
     connect(action, &QAction::triggered, this, &PlaylistDock::onGotoActionTriggered);
     Actions.add("playlistGoToAction", action);
 
@@ -747,6 +756,10 @@ void PlaylistDock::setupActions()
 
     action = new QAction(tr("Move Up"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Up));
+    action->setEnabled(false);
+    connect(this, &PlaylistDock::selectionChanged, action, [=]() {
+        action->setEnabled(m_view->currentIndex().isValid() && m_model.playlist());
+    });
     connect(action, &QAction::triggered, m_selectionModel, [=]() {
         raise();
         moveClipUp();
@@ -758,6 +771,10 @@ void PlaylistDock::setupActions()
     Actions.add("playlistMoveUpAction", action);
 
     action = new QAction(tr("Move Down"), this);
+    action->setEnabled(false);
+    connect(this, &PlaylistDock::selectionChanged, action, [=]() {
+        action->setEnabled(m_view->currentIndex().isValid() && m_model.playlist());
+    });
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Down));
     connect(action, &QAction::triggered, m_selectionModel, [=]() {
         raise();
@@ -770,6 +787,7 @@ void PlaylistDock::setupActions()
     Actions.add("playlistMoveDownAction", action);
 
     action = new QAction(tr("Add Selected to Timeline"), this);
+    action->setEnabled(false);
     connect(action, &QAction::triggered, this, &PlaylistDock::onAddToTimelineActionTriggered);
     connect(this, &PlaylistDock::selectionChanged, action, [=]() {
         action->setEnabled(m_selectionModel->selection().size() > 0);
@@ -777,6 +795,7 @@ void PlaylistDock::setupActions()
     Actions.add("playlistAddToTimelineAction", action);
 
     action = new QAction(tr("Add Selected to Slideshow"), this);
+    action->setEnabled(false);
     connect(action, &QAction::triggered, this, &PlaylistDock::onAddToSlideshowActionTriggered);
     connect(this, &PlaylistDock::selectionChanged, action, [=]() {
         action->setEnabled(m_selectionModel->selection().size() > 0);
@@ -784,6 +803,10 @@ void PlaylistDock::setupActions()
     Actions.add("playlistAddToSlideshowAction", action);
 
     action = new QAction(tr("Sort By Name"), this);
+    action->setEnabled(false);
+    connect(this, &PlaylistDock::selectionChanged, action, [=]() {
+        action->setEnabled(m_selectionModel->selection().size() > 0);
+    });
     connect(action, &QAction::triggered, this, [&](bool checked) {
         resetPlaylistIndex();
         MAIN.undoStack()->push(
@@ -792,6 +815,10 @@ void PlaylistDock::setupActions()
     Actions.add("playlistSortByNameAction", action);
 
     action = new QAction(tr("Sort By Date"), this);
+    action->setEnabled(false);
+    connect(this, &PlaylistDock::selectionChanged, action, [=]() {
+        action->setEnabled(m_selectionModel->selection().size() > 0);
+    });
     connect(action, &QAction::triggered, this, [&](bool checked) {
         resetPlaylistIndex();
         MAIN.undoStack()->push(
@@ -1175,6 +1202,12 @@ void PlaylistDock::setupActions()
         }
     });
 
+    action = new QAction(tr("Log Event"), this);
+    action->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_D));
+    action->setToolTip(tr("Add an item at the current playback position"));
+    connect(action, &QAction::triggered, this, &PlaylistDock::onLogEventActionTriggered);
+    Actions.add("playlistLogEventAction", action);
+
     action = new QAction(tr("Search"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_F));
     connect(action, &QAction::triggered, this, [=]() {
@@ -1183,6 +1216,39 @@ void PlaylistDock::setupActions()
         m_searchField->setFocus();
     });
     Actions.add("playlistSearch", action, m_mainMenu->title());
+}
+
+QList<int> PlaylistDock::selection() const
+{
+    QList<int> result;
+    if (!m_selectionModel)
+        return result;
+    for (const auto &index : m_selectionModel->selectedIndexes()) {
+        const auto sourceIndex = m_proxyModel->mapToSource(index);
+        if (sourceIndex.isValid() && !result.contains(sourceIndex.row()))
+            result.append(sourceIndex.row());
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+bool PlaylistDock::setSelection(const QList<int> &indexes)
+{
+    QItemSelection selection;
+    QModelIndex current;
+    for (const int index : indexes) {
+        const auto sourceIndex = m_model.index(index, 0);
+        const auto proxyIndex = m_proxyModel->mapFromSource(sourceIndex);
+        if (!proxyIndex.isValid())
+            return false;
+        selection.select(proxyIndex, proxyIndex);
+        if (!current.isValid())
+            current = proxyIndex;
+    }
+    m_selectionModel->select(selection,
+                             QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    m_selectionModel->setCurrentIndex(current, QItemSelectionModel::NoUpdate);
+    return true;
 }
 
 int PlaylistDock::position()
@@ -1375,6 +1441,8 @@ void PlaylistDock::addFiles(int row, const QList<QUrl> &urls)
                     else
                         MAIN.undoStack()->push(
                             new Playlist::InsertCommand(m_model, MLT.XML(producer), insertNextAt++));
+                } else {
+                    continue;
                 }
             }
             if (first) {
@@ -1569,6 +1637,46 @@ void PlaylistDock::onRemoveActionTriggered()
     }
 }
 
+void PlaylistDock::onLogEventActionTriggered()
+{
+    Mlt::Producer producer(MLT.isClip() ? MLT.producer() : MLT.savedProducer());
+    if (!producer.is_valid() || MAIN.isSourceClipMyProject())
+        return;
+
+    // Get current playback position
+    int currentPosition = MLT.producer() && MLT.producer()->is_valid() ? MLT.producer()->position()
+                                                                       : 0;
+    double fps = MLT.profile().fps();
+
+    int inPoint = currentPosition - qFloor(3.0 * fps) - 1;
+    if (inPoint < 0)
+        inPoint = 0;
+
+    int outPoint = currentPosition + qFloor(3.0 * fps);
+    int producerLength = producer.get_length();
+    if (outPoint > producerLength - 1)
+        outPoint = producerLength - 1;
+
+    show();
+    raise();
+
+    if (!MLT.isLiveProducer(&producer)) {
+        ProxyManager::generateIfNotExists(producer);
+        assignToBin(producer);
+        producer.set_in_and_out(inPoint, outPoint);
+        MAIN.undoStack()->push(new Playlist::AppendCommand(m_model, MLT.XML(&producer)));
+    } else {
+        DurationDialog durationDialog(this);
+        durationDialog.setDuration(outPoint - inPoint + 1);
+        if (durationDialog.exec() == QDialog::Accepted) {
+            producer.set("length", durationDialog.duration());
+            producer.set_in_and_out(0, durationDialog.duration() - 1);
+            assignToBin(producer);
+            MAIN.undoStack()->push(new Playlist::AppendCommand(m_model, MLT.XML(&producer)));
+        }
+    }
+}
+
 void PlaylistDock::onSetFileDateActionTriggered()
 {
     QModelIndex index = m_proxyModel->mapToSource(m_view->currentIndex());
@@ -1636,7 +1744,8 @@ void PlaylistDock::onOpenActionTriggered()
         Mlt::Producer *p = new Mlt::Producer(i->producer);
         p->set_in_and_out(i->frame_in, i->frame_out);
         setPlaylistIndex(p, index.row());
-        emit clipOpened(p, Settings.playlistAutoplay());
+        bool isNonSequenceImage = MLT.isImageProducer(p) && !p->get_int(kShotcutSequenceProperty);
+        emit clipOpened(p, isNonSequenceImage ? false : Settings.playlistAutoplay());
         delete i;
         m_iconsView->resetMultiSelect();
     }
@@ -1673,7 +1782,9 @@ void PlaylistDock::viewDoubleClicked(const QModelIndex &index)
             p->set_in_and_out(i->frame_in, i->frame_out);
             setPlaylistIndex(p, sourceIndex.row());
             setIndex(index.row());
-            emit clipOpened(p, Settings.playlistAutoplay());
+            bool isNonSequenceImage = MLT.isImageProducer(p)
+                                      && !p->get_int(kShotcutSequenceProperty);
+            emit clipOpened(p, isNonSequenceImage ? false : Settings.playlistAutoplay());
         }
         delete i;
         m_iconsView->resetMultiSelect();
@@ -1722,6 +1833,35 @@ void PlaylistDock::onPlaylistModified()
     bool nonEmptyModel = m_model.rowCount() > 0;
     Actions["playlistRemoveAllAction"]->setEnabled(nonEmptyModel);
     Actions["playlistSelectAllAction"]->setEnabled(nonEmptyModel);
+}
+
+void PlaylistDock::onItemUpdated(const QModelIndex &topLeft,
+                                 const QModelIndex &bottomRight,
+                                 const QVector<int> &)
+{
+    if (topLeft.row() != bottomRight.row() || topLeft.column() != 0
+        || bottomRight.column() != m_model.columnCount())
+        return;
+    const int row = topLeft.row();
+    if (!MLT.isClip() || !MLT.producer()
+        || MLT.producer()->get_int(kPlaylistIndexProperty) != row + 1)
+        return;
+    QScopedPointer<Mlt::ClipInfo> info(m_model.playlist()->clip_info(row));
+    if (!info || !info->producer || !info->producer->is_valid())
+        return;
+    Mlt::Producer displayed = MLT.producer()->is_cut() ? MLT.producer()->parent()
+                                                       : Mlt::Producer(*MLT.producer());
+    Mlt::Producer updated = info->producer->is_cut() ? info->producer->parent()
+                                                     : Mlt::Producer(*info->producer);
+    if (MLT.uuid(displayed) != MLT.uuid(updated))
+        return;
+    const int position = qBound(info->frame_in, MLT.producer()->position(), info->frame_out);
+    const bool play = !MLT.isPaused();
+    auto producer = new Mlt::Producer(info->producer);
+    producer->set_in_and_out(info->frame_in, info->frame_out);
+    producer->set(kPlaylistIndexProperty, row + 1);
+    MAIN.openCut(producer, play);
+    MLT.seek(position);
 }
 
 void PlaylistDock::onPlaylistCleared()
@@ -2078,7 +2218,7 @@ void PlaylistDock::onAddFilesActionTriggered()
     if (filenames.length() > 0) {
         Settings.setOpenPath(QFileInfo(filenames.first()).path());
         for (const auto &s : filenames) {
-            urls << s;
+            urls << QUrl::fromLocalFile(s);
         }
         mimeData.setUrls(urls);
         auto index = m_proxyModel->mapToSource(m_view->currentIndex());

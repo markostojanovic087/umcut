@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2024 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,6 +20,7 @@
 #include "Logger.h"
 #include "dialogs/textviewerdialog.h"
 #include "mainwindow.h"
+#include "settings.h"
 #include "util.h"
 
 #include <QAction>
@@ -35,12 +36,15 @@ MeltJob::MeltJob(const QString &name,
                  const QString &xml,
                  int frameRateNum,
                  int frameRateDen,
-                 QThread::Priority priority)
+                 QThread::Priority priority,
+                 bool useHardwareDecoder)
     : AbstractJob(name, priority)
     , m_isStreaming(false)
     , m_previousPercent(0)
     , m_currentFrame(0)
     , m_useMultiConsumer(false)
+    , m_attachPlacebo(false)
+    , m_useHardwareDecoder(useHardwareDecoder)
 {
     setTarget(name);
     if (!xml.isEmpty()) {
@@ -49,9 +53,10 @@ MeltJob::MeltJob(const QString &name,
         connect(action, SIGNAL(triggered()), this, SLOT(onViewXmlTriggered()));
         m_standardActions << action;
         m_xml.reset(Util::writableTemporaryFile(name, "shotcut-XXXXXX.mlt"));
-        m_xml->open();
-        m_xml->write(xml.toUtf8());
-        m_xml->close();
+        if (m_xml->open()) {
+            m_xml->write(xml.toUtf8());
+            m_xml->close();
+        }
     } else {
         // Not an EncodeJob
         QAction *action = new QAction(tr("Open"), this);
@@ -60,7 +65,7 @@ MeltJob::MeltJob(const QString &name,
         connect(action, SIGNAL(triggered()), this, SLOT(onOpenTiggered()));
         m_successActions << action;
 
-        action = new QAction(tr("Show In Folder"), this);
+        action = new QAction(tr("Show In Files"), this);
         action->setToolTip(tr("Show In Files"));
         connect(action, SIGNAL(triggered()), this, SLOT(onShowInFilesTriggered()));
         m_successActions << action;
@@ -130,6 +135,15 @@ void MeltJob::start()
     args << "-verbose";
     args << "-progress2";
     args << "-abort";
+    // melt publishes the shared Vulkan device when any argument starts with
+    // "placebo.". A clip-only XML has no placebo service, so the avformat
+    // producer would open before a device exists. "-attach" is parsed before
+    // the producer; a later one still appends the producer as a cut and the
+    // XML consumer is no longer attached to it. "placebo." is not a filter.
+    if (m_attachPlacebo) {
+        args << QStringLiteral("-attach");
+        args << QStringLiteral("placebo.");
+    }
     if (!m_xml.isNull()) {
         if (m_useMultiConsumer) {
             args << "xml:" + QUrl::toPercentEncoding(xmlPath()) + "?multi:1";
@@ -147,14 +161,27 @@ void MeltJob::start()
         args << QStringLiteral("out=%1").arg(m_out);
     }
     LOG_DEBUG() << meltPath.absoluteFilePath() + " " + args.join(' ');
+    QProcessEnvironment env = processEnvironment();
+    if (env.isEmpty())
+        env = QProcessEnvironment::systemEnvironment();
 #ifndef Q_OS_MAC
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     // These environment variables fix rich text rendering for high DPI
     // fractional or otherwise.
     env.insert("QT_AUTO_SCREEN_SCALE_FACTOR", "1");
     env.insert("QT_SCALE_FACTOR_ROUNDING_POLICY", "PassThrough");
-    setProcessEnvironment(env);
 #endif
+#ifdef Q_OS_MAC
+    // Prevent melt from appearing in the Dock by using the offscreen Qt
+    // platform instead of Cocoa, which would register it as a foreground app.
+    // GPU processing requires OpenGL, so skip this when it is enabled.
+    if (!Settings.isMovit())
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+#endif
+    if (!m_useHardwareDecoder) {
+        env.remove("MLT_AVFORMAT_HWACCEL");
+    }
+    env.remove("MLT_AVFORMAT_HWACCEL_PPS");
+    setProcessEnvironment(env);
 #ifdef Q_OS_WIN
     if (m_isStreaming)
         args << "-getc";
@@ -164,10 +191,13 @@ void MeltJob::start()
 
 QString MeltJob::xml()
 {
-    m_xml->open();
-    QString s(m_xml->readAll());
-    m_xml->close();
-    return s;
+    if (m_xml->open()) {
+        QString s(m_xml->readAll());
+        m_xml->close();
+        return s;
+    } else {
+        return QString();
+    }
 }
 
 void MeltJob::setIsStreaming(bool streaming)
@@ -178,6 +208,11 @@ void MeltJob::setIsStreaming(bool streaming)
 void MeltJob::setUseMultiConsumer(bool multi)
 {
     m_useMultiConsumer = multi;
+}
+
+void MeltJob::setAttachPlacebo(bool attach)
+{
+    m_attachPlacebo = attach;
 }
 
 void MeltJob::setInAndOut(int in, int out)
@@ -208,19 +243,26 @@ void MeltJob::onReadyRead()
         index = msg.indexOf("percentage:");
         if (index > -1) {
             int percent = msg.mid(index + 11).toInt();
-            if (percent > 0 && percent != m_previousPercent) {
+            if (percent > m_previousPercent) {
                 emit progressUpdated(m_item, percent);
                 QCoreApplication::processEvents();
                 m_previousPercent = percent;
             }
         } else {
             appendToLog(msg);
+            index = msg.indexOf("[consumer avformat] finished");
+            if (index > -1) {
+                m_previousPercent = 100;
+            }
         }
     } while (!msg.isEmpty());
 }
 
 void MeltJob::onFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
+    // Prevent false negative by assuming melt progress (max 99%) near the end is success.
+    if (m_previousPercent >= 99)
+        exitCode = 0;
     AbstractJob::onFinished(exitCode, exitStatus);
     if (exitStatus != QProcess::NormalExit && exitCode != 0 && !stopped()) {
         Mlt::Producer producer(m_profile, "colour:");

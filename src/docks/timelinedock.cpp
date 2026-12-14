@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,6 +23,7 @@
 #include "commands/timelinecommands.h"
 #include "controllers/filtercontroller.h"
 #include "dialogs/alignaudiodialog.h"
+#include "dialogs/audiomixingassistantdialog.h"
 #include "dialogs/durationdialog.h"
 #include "dialogs/editmarkerdialog.h"
 #include "dialogs/longuitask.h"
@@ -57,6 +58,7 @@
 #include <QGuiApplication>
 #include <QLabel>
 #include <QMenu>
+#include <QMessageBox>
 #include <QProgressBar>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -68,9 +70,156 @@
 #include <QWidgetAction>
 #include <qlistwidget.h>
 
+#include <cmath>
+
 static const char *kFileUrlProtocol = "file://";
 static const char *kFilesUrlDelimiter = ",file://";
 static const int kRecordingTimerIntervalMs = 1000;
+
+namespace {
+
+struct PendingTransitionState
+{
+    int duration = 0;
+    int rightIn = -1;
+    Mlt::Producer rightClip;
+};
+
+static bool isTransitionClipboardClip(const Mlt::ClipInfo &info)
+{
+    return info.producer && info.producer->is_valid()
+           && info.producer->get(kShotcutTransitionProperty);
+}
+
+static int transitionClipboardDuration(const Mlt::ClipInfo &info)
+{
+    return qMax(1, info.frame_count);
+}
+
+static void clearPendingTransition(PendingTransitionState &state)
+{
+    state.duration = 0;
+    state.rightIn = -1;
+    state.rightClip = Mlt::Producer();
+}
+
+static void beginPendingTransition(PendingTransitionState &state, const Mlt::ClipInfo &info)
+{
+    state.duration = transitionClipboardDuration(info);
+    state.rightIn = -1;
+    state.rightClip = Mlt::Producer();
+    Mlt::Tractor transition(*info.producer);
+    QScopedPointer<Mlt::Producer> transitionRight(transition.track(1));
+    if (transitionRight && transitionRight->is_valid()) {
+        state.rightIn = transitionRight->get_in();
+        state.rightClip = Mlt::Producer(*transitionRight);
+    }
+}
+
+static bool matchesPendingTransitionRight(PendingTransitionState &state, Mlt::Producer &clip)
+{
+    return state.duration > 0 && state.rightIn >= 0 && state.rightClip.is_valid()
+           && clip.same_clip(state.rightClip);
+}
+
+static void applyTransitionAwareInOut(Mlt::Producer &clip,
+                                      const Mlt::ClipInfo &info,
+                                      bool matchesPendingTransition,
+                                      int pendingTransitionRightIn)
+{
+    if (matchesPendingTransition)
+        clip.set_in_and_out(qMin(pendingTransitionRightIn, info.frame_out), info.frame_out);
+    else
+        clip.set_in_and_out(info.frame_in, info.frame_out);
+}
+
+} // namespace
+
+/*!
+    \qmltype TimelineDock
+    \inqmlmodule org.shotcut.qml
+    \brief The timeline dock controller, available as the \c timeline context property.
+
+    \c timeline is injected into the Timeline QML view and exposes properties and
+    methods for querying and controlling clip selection, the playhead position,
+    the current track, and audio recording.
+*/
+
+/*!
+    \qmlsignal TimelineDock::currentTrackChanged()
+    \brief Emitted when \l currentTrack changes.
+*/
+
+/*!
+    \qmlsignal TimelineDock::selectionChanged()
+    \brief Emitted when the clip \l selection changes.
+*/
+
+/*!
+    \qmlsignal TimelineDock::positionChanged(int position)
+    \brief Emitted when the playhead time \a position changes.
+*/
+
+/*!
+    \qmlsignal TimelineDock::loopChanged()
+    \brief Emitted when the loop region start or end time changes.
+*/
+
+/*!
+    \qmlsignal TimelineDock::clipOpened(var producer)
+    \brief Emitted when a clip is opened for source preview. \a producer is the opened clip's producer.
+*/
+
+/*!
+    \qmlsignal TimelineDock::showStatusMessage(string message)
+    \brief Emitted to request a \a message be shown in the status bar.
+*/
+
+/*!
+    \qmlsignal TimelineDock::durationChanged()
+    \brief Emitted when the total timeline duration changes.
+*/
+
+/*!
+    \qmlsignal TimelineDock::isRecordingChanged(bool recording)
+    \brief Emitted when recording starts or stops. \a recording is \c true when recording begins.
+*/
+
+/*!
+    \qmlproperty int TimelineDock::position
+    \brief The current playhead position in frames. Settable — setting this seeks the player.
+*/
+
+/*!
+    \qmlproperty bool TimelineDock::isRecording
+    \brief \c true when audio recording is in progress. Read-only.
+*/
+
+/*!
+    \qmlproperty int TimelineDock::loopStart
+    \brief The start frame of the current loop region, or \c -1 if no loop is set. Read-only.
+*/
+
+/*!
+    \qmlproperty int TimelineDock::loopEnd
+    \brief The end frame of the current loop region, or \c -1 if no loop is set. Read-only.
+*/
+
+/*!
+    \qmlmethod bool TimelineDock::isMultitrackSelected()
+    \brief Returns \c true if the timeline output is currently selected.
+*/
+
+/*!
+    \qmlmethod int TimelineDock::selectedTrack()
+    \brief Returns the index of the selected track when a single track is selected,
+    or \c -1 otherwise.
+*/
+
+/*!
+    \qmlmethod bool TimelineDock::isFloating()
+    \brief Returns \c true if the timeline dock is currently floating (undocked).
+*/
 
 TimelineDock::TimelineDock(QWidget *parent)
     : QDockWidget(parent)
@@ -85,13 +234,13 @@ TimelineDock::TimelineDock(QWidget *parent)
     setObjectName("TimelineDock");
     QDockWidget::setWindowTitle(tr("Timeline"));
     resize(400, 300);
-    setMinimumSize(QSize(200, 200));
+    setMinimumSize(QSize(200, 120));
     setAcceptDrops(true);
     QIcon icon = QIcon::fromTheme("view-time-schedule",
                                   QIcon(":/icons/oxygen/32x32/actions/view-time-schedule.png"));
-    setWindowIcon(icon);
+    setWhatsThis("https://forum.shotcut.org/t/about-the-timeline/12952/1");
 
-    toggleViewAction()->setIcon(windowIcon());
+    toggleViewAction()->setIcon(icon);
     setupActions();
 
     m_mainMenu = new QMenu(tr("Timeline"), this);
@@ -104,8 +253,10 @@ TimelineDock::TimelineDock(QWidget *parent)
     trackOperationsMenu->addAction(Actions["timelineMoveTrackUpAction"]);
     trackOperationsMenu->addAction(Actions["timelineMoveTrackDownAction"]);
     trackOperationsMenu->addAction(Actions["timelineToggleTrackHiddenAction"]);
+    trackOperationsMenu->addAction(Actions["timelineToggleOtherTracksHiddenAction"]);
     trackOperationsMenu->addAction(Actions["timelineToggleTrackLockedAction"]);
     trackOperationsMenu->addAction(Actions["timelineToggleTrackMuteAction"]);
+    trackOperationsMenu->addAction(Actions["timelineToggleOtherTracksMuteAction"]);
     trackOperationsMenu->addAction(Actions["timelineToggleTrackBlendingAction"]);
     m_mainMenu->addMenu(trackOperationsMenu);
     QMenu *trackHeightMenu = new QMenu(tr("Track Height"), this);
@@ -140,6 +291,7 @@ TimelineDock::TimelineDock(QWidget *parent)
     editMenu->addAction(Actions["timelineRippleTrimClipOutAction"]);
     editMenu->addAction(Actions["timelineSplitAction"]);
     editMenu->addAction(Actions["timelineSplitAllTracksAction"]);
+    editMenu->addAction(Actions["timelineAudioMixingAssistantAction"]);
     editMenu->addAction(Actions["timelineApplyCopiedFiltersAction"]);
     editMenu->addAction(Actions["timelineFreezeFrameAction"]);
     m_mainMenu->addMenu(editMenu);
@@ -304,6 +456,10 @@ TimelineDock::TimelineDock(QWidget *parent)
         connect(&m_model, &MultitrackModel::rowsRemoved, this, &TimelineDock::onRowsRemoved);
         connect(&m_model, &MultitrackModel::rowsMoved, this, &TimelineDock::onRowsMoved);
         connect(&m_model,
+                &MultitrackModel::bulkUpdateFinished,
+                this,
+                &TimelineDock::onBulkUpdateFinished);
+        connect(&m_model,
                 &MultitrackModel::noMoreEmptyTracks,
                 this,
                 &TimelineDock::onNoMoreEmptyTracks,
@@ -312,6 +468,7 @@ TimelineDock::TimelineDock(QWidget *parent)
     });
 
     connect(&m_model, &MultitrackModel::aboutToClose, this, [&]() {
+        m_subtitlesModel.load(nullptr);
         setSelection();
         disconnect(&m_model,
                    &MultitrackModel::modified,
@@ -323,6 +480,10 @@ TimelineDock::TimelineDock(QWidget *parent)
         disconnect(&m_model, &MultitrackModel::rowsInserted, this, &TimelineDock::onRowsInserted);
         disconnect(&m_model, &MultitrackModel::rowsRemoved, this, &TimelineDock::onRowsRemoved);
         disconnect(&m_model, &MultitrackModel::rowsMoved, this, &TimelineDock::onRowsMoved);
+        disconnect(&m_model,
+                   &MultitrackModel::bulkUpdateFinished,
+                   this,
+                   &TimelineDock::onBulkUpdateFinished);
         disconnect(&m_model,
                    &MultitrackModel::noMoreEmptyTracks,
                    this,
@@ -452,8 +613,9 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Show/Hide Selected Track"), this);
 #ifdef Q_OS_MAC
-    // macOS uses Cmd+H to hide an app.
-    action->setShortcut(QKeySequence(Qt::META | Qt::Key_H));
+    // macOS uses Cmd+H to hide an app and Ctrl+H is intercepted at the OS level,
+    // so use shift+H.
+    action->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_H));
 #else
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
 #endif
@@ -466,16 +628,18 @@ void TimelineDock::setupActions()
     });
     Actions.add("timelineToggleTrackHiddenAction", action);
 
+    action = new QAction(tr("Show/Hide Other Tracks"), this);
+    connect(action, &QAction::triggered, this, [&]() {
+        if (!isMultitrackValid())
+            return;
+        show();
+        raise();
+        toggleOtherTracksHidden(currentTrack());
+    });
+    Actions.add("timelineToggleOtherTracksHiddenAction", action);
+
     action = new QAction(tr("Lock/Unlock Selected Track"), this);
-#ifdef Q_OS_MAC
-    // macOS uses Cmd+H to hide an app and Cmd+M to minimize. Therefore, we force
-    // it to be the apple keyboard control key aka meta. Therefore, to be
-    // consistent with all track header toggles, we make the lock toggle also use
-    // meta.
-    action->setShortcut(QKeySequence(Qt::META | Qt::Key_L));
-#else
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_L));
-#endif
     connect(action, &QAction::triggered, this, [&]() {
         if (!isMultitrackValid())
             return;
@@ -500,6 +664,16 @@ void TimelineDock::setupActions()
         toggleTrackMute(currentTrack());
     });
     Actions.add("timelineToggleTrackMuteAction", action);
+
+    action = new QAction(tr("Mute/Unmute Other Tracks"), this);
+    connect(action, &QAction::triggered, this, [&]() {
+        if (!isMultitrackValid())
+            return;
+        show();
+        raise();
+        toggleOtherTracksMute(currentTrack());
+    });
+    Actions.add("timelineToggleOtherTracksMuteAction", action);
 
     action = new QAction(tr("Blend/Unblend Selected Track"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_B));
@@ -615,11 +789,13 @@ void TimelineDock::setupActions()
     connect(action, &QAction::triggered, this, [&]() {
         if (!isMultitrackValid() || !isVisible())
             return;
-        if (selection().isEmpty())
+        if (selection().isEmpty()) {
             selectClipUnderPlayhead();
+            return;
+        }
         int newClipIndex = -1;
         int trackIndex = currentTrack() - 1;
-        if (!selection().isEmpty() && trackIndex > -1 && !selection().isEmpty()) {
+        if (trackIndex > -1) {
             int navigationPosition = centerOfClip(selection().first().y(), selection().first().x());
             newClipIndex = clipIndexAtPosition(trackIndex, navigationPosition);
         }
@@ -636,11 +812,13 @@ void TimelineDock::setupActions()
     connect(action, &QAction::triggered, this, [&]() {
         if (!isMultitrackValid() || !isVisible())
             return;
-        if (selection().isEmpty())
+        if (selection().isEmpty()) {
             selectClipUnderPlayhead();
+            return;
+        }
         int newClipIndex = -1;
         int trackIndex = currentTrack() + 1;
-        if (trackIndex < model()->trackList().count() && !selection().isEmpty()) {
+        if (trackIndex < model()->trackList().count()) {
             int navigationPosition = centerOfClip(selection().first().y(), selection().first().x());
             newClipIndex = clipIndexAtPosition(trackIndex, navigationPosition);
         }
@@ -653,21 +831,25 @@ void TimelineDock::setupActions()
     Actions.add("timelineSelectClipBelowAction", action);
 
     action = new QAction(tr("Set Current Track Above"), this);
-    action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Up));
+    action->setShortcut(QKeySequence(Qt::Key_Up));
+    action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     connect(action, &QAction::triggered, this, [&]() {
         if (!isMultitrackValid() || !isVisible())
             return;
         incrementCurrentTrack(-1);
     });
+    m_quickView.addAction(action);
     Actions.add("timelineCurrentTrackAboveAction", action);
 
     action = new QAction(tr("Set Current Track Below"), this);
-    action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Down));
+    action->setShortcut(QKeySequence(Qt::Key_Down));
+    action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     connect(action, &QAction::triggered, this, [&]() {
         if (!isMultitrackValid() || !isVisible())
             return;
         incrementCurrentTrack(1);
     });
+    m_quickView.addAction(action);
     Actions.add("timelineCurrentTrackBelowAction", action);
 
     action = new QAction(tr("Select Clip Under Playhead"), this);
@@ -687,6 +869,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Cu&t"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_X));
+    action->setWhatsThis("https://forum.shotcut.org/t/cut-copy-and-paste-editing/12981/1");
     icon = QIcon::fromTheme("edit-cut", QIcon(":/icons/oxygen/32x32/actions/edit-cut.png"));
     action->setIcon(icon);
     action->setEnabled(false);
@@ -711,6 +894,7 @@ void TimelineDock::setupActions()
     copyShortcuts << QKeySequence(Qt::CTRL | Qt::Key_C);
     copyShortcuts << QKeySequence(Qt::Key_C);
     action->setShortcuts(copyShortcuts);
+    action->setWhatsThis("https://forum.shotcut.org/t/cut-copy-and-paste-editing/12981/1");
     icon = QIcon::fromTheme("edit-copy", QIcon(":/icons/oxygen/32x32/actions/edit-copy.png"));
     action->setIcon(icon);
     action->setEnabled(false);
@@ -740,6 +924,7 @@ void TimelineDock::setupActions()
     pasteShortcuts << QKeySequence(Qt::CTRL | Qt::Key_V);
     pasteShortcuts << QKeySequence(Qt::Key_V);
     action->setShortcuts(pasteShortcuts);
+    action->setWhatsThis("https://forum.shotcut.org/t/cut-copy-and-paste-editing/12981/1");
     icon = QIcon::fromTheme("edit-paste", QIcon(":/icons/oxygen/32x32/actions/edit-paste.png"));
     action->setIcon(icon);
     connect(action, &QAction::triggered, this, [&]() {
@@ -752,6 +937,7 @@ void TimelineDock::setupActions()
     action = new QAction(tr("Nudge Forward"), this);
     action->setShortcut(QKeySequence(Qt::Key_Period));
     action->setEnabled(false);
+    action->setWhatsThis("https://forum.shotcut.org/t/nudge-tool/43158/1");
     connect(action, &QAction::triggered, this, [&]() {
         auto selectedClips = selection();
         if (selectedClips.size() == 1) {
@@ -789,6 +975,7 @@ void TimelineDock::setupActions()
     action = new QAction(tr("Nudge Backward"), this);
     action->setShortcut(QKeySequence(Qt::Key_Comma));
     action->setEnabled(false);
+    action->setWhatsThis("https://forum.shotcut.org/t/nudge-tool/43158/1");
     connect(action, &QAction::triggered, this, [&]() {
         auto selectedClips = selection();
         if (selectedClips.size() == 1) {
@@ -848,11 +1035,6 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Lift"), this);
     action->setShortcut(QKeySequence(Qt::Key_Z));
-    QList<QKeySequence> liftShortcuts;
-    liftShortcuts << QKeySequence(Qt::Key_Z);
-    liftShortcuts << QKeySequence(Qt::Key_Backspace);
-    liftShortcuts << QKeySequence(Qt::Key_Delete);
-    action->setShortcuts(liftShortcuts);
     icon = QIcon::fromTheme("lift", QIcon(":/icons/oxygen/32x32/actions/lift.png"));
     action->setIcon(icon);
     connect(action, &QAction::triggered, this, [&]() {
@@ -863,6 +1045,14 @@ void TimelineDock::setupActions()
         liftSelection();
     });
     Actions.add("timelineLiftAction", action);
+    action = new QAction(action->text(), this);
+    QList<QKeySequence> liftShortcuts;
+    liftShortcuts << QKeySequence(Qt::Key_Backspace);
+    liftShortcuts << QKeySequence(Qt::Key_Delete);
+    action->setShortcuts(liftShortcuts);
+    action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(action);
+    connect(action, &QAction::triggered, Actions["timelineLiftAction"], &QAction::trigger);
 
     action = new QAction(tr("Overwrite"), this);
     action->setShortcut(QKeySequence(Qt::Key_B));
@@ -896,6 +1086,10 @@ void TimelineDock::setupActions()
             for (auto c : selected) {
                 clipIndex = c.x();
                 trackIndex = c.y();
+                if (isTrackLocked(trackIndex)) {
+                    emit warnTrackLocked(trackIndex);
+                    continue;
+                }
                 if (clipIndexAtPlayhead(trackIndex) == clipIndex && !isBlank(trackIndex, clipIndex)
                     && !isTransition(trackIndex, clipIndex)) {
                     auto info = m_model.getClipInfo(trackIndex, clipIndex);
@@ -913,6 +1107,9 @@ void TimelineDock::setupActions()
             trackIndex = currentTrack();
             chooseClipAtPosition(m_position, trackIndex, clipIndex);
             if (trackIndex < 0 || clipIndex < 0) {
+                return;
+            } else if (isTrackLocked(trackIndex)) {
+                emit warnTrackLocked(trackIndex);
                 return;
             } else if (isBlank(trackIndex, clipIndex)) {
                 return;
@@ -946,6 +1143,9 @@ void TimelineDock::setupActions()
         for (int trackIndex = 0; trackIndex < m_model.rowCount(); trackIndex++) {
             int clipIndex = clipIndexAtPosition(trackIndex, m_position);
             if (clipIndex < 0 || isBlank(trackIndex, clipIndex)) {
+                continue;
+            }
+            if (isTrackLocked(trackIndex)) {
                 continue;
             }
             if (isTransition(trackIndex, clipIndex)) {
@@ -986,6 +1186,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Create/Edit Marker"), this);
     action->setShortcut(QKeySequence(Qt::Key_M));
+    action->setWhatsThis("https://forum.shotcut.org/t/timeline-markers/30535/1");
     icon = QIcon::fromTheme("marker", QIcon(":/icons/oxygen/32x32/actions/marker.png"));
     action->setIcon(icon);
     connect(action, &QAction::triggered, this, [&]() {
@@ -999,6 +1200,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Previous Marker"), this);
     action->setShortcut(QKeySequence(Qt::Key_Less));
+    action->setWhatsThis("https://forum.shotcut.org/t/timeline-markers/30535/1");
     icon = QIcon::fromTheme("format-indent-less",
                             QIcon(":/icons/oxygen/32x32/actions/format-indent-less.png"));
     action->setIcon(icon);
@@ -1013,6 +1215,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Next Marker"), this);
     action->setShortcut(QKeySequence(Qt::Key_Greater));
+    action->setWhatsThis("https://forum.shotcut.org/t/timeline-markers/30535/1");
     icon = QIcon::fromTheme("format-indent-more",
                             QIcon(":/icons/oxygen/32x32/actions/format-indent-more.png"));
     action->setIcon(icon);
@@ -1066,6 +1269,7 @@ void TimelineDock::setupActions()
     action = new QAction(tr("Rectangle Selection"), this);
     action->setCheckable(true);
     action->setChecked(Settings.timelineRectangleSelect());
+    action->setWhatsThis("https://forum.shotcut.org/t/rectangle-selection/42202/1");
     connect(action, &QAction::triggered, this, [&](bool checked) {
         Settings.setTimelineRectangleSelect(checked);
     });
@@ -1095,6 +1299,17 @@ void TimelineDock::setupActions()
         action->setChecked(Settings.timelineAutoAddTracks());
     });
     Actions.add("timelineAutoAddTracksAction", action);
+
+    action = new QAction(tr("Create Transitions on Overlap"), this);
+    action->setCheckable(true);
+    action->setChecked(Settings.timelineAllowTransitions());
+    connect(action, &QAction::triggered, this, [&](bool checked) {
+        Settings.setTimelineAllowTransitions(checked);
+    });
+    connect(&Settings, &ShotcutSettings::timelineAllowTransitionsChanged, action, [=]() {
+        action->setChecked(Settings.timelineAllowTransitions());
+    });
+    Actions.add("timelineAllowTransitionsAction", action);
 
     action = new QAction(tr("Snap"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_P));
@@ -1139,6 +1354,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Ripple All Tracks"), this);
     action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_R));
+    action->setWhatsThis("https://forum.shotcut.org/t/timeline-ripple-all-tracks/23701/1");
     icon = QIcon::fromTheme("ripple-all", QIcon(":/icons/oxygen/32x32/actions/ripple-all.png"));
     action->setIcon(icon);
     action->setCheckable(true);
@@ -1153,6 +1369,7 @@ void TimelineDock::setupActions()
 
     action = new QAction(tr("Ripple Markers"), this);
     action->setShortcut(QKeySequence(Qt::ALT | Qt::Key_R));
+    action->setWhatsThis("https://forum.shotcut.org/t/timeline-markers/30535/1");
     icon = QIcon::fromTheme("ripple-marker",
                             QIcon(":/icons/oxygen/32x32/actions/ripple-marker.png"));
     action->setIcon(icon);
@@ -1223,6 +1440,28 @@ void TimelineDock::setupActions()
         action->setChecked(Settings.timelineShowThumbnails());
     });
     Actions.add("timelineShowThumbnailsAction", action);
+
+    action = new QAction(tr("Rounded Corners"), this);
+    action->setCheckable(true);
+    action->setChecked(Settings.timelineRoundedCorners());
+    connect(action, &QAction::triggered, this, [&](bool checked) {
+        Settings.setTimelineRoundedCorners(checked);
+    });
+    connect(&Settings, &ShotcutSettings::timelineRoundedCornersChanged, action, [=]() {
+        action->setChecked(Settings.timelineRoundedCorners());
+    });
+    Actions.add("timelineRoundedCornersAction", action);
+
+    action = new QAction(tr("Sync Zoom With Keyframes"), this);
+    action->setCheckable(true);
+    action->setChecked(Settings.timelineSyncZoomKeyframes());
+    connect(action, &QAction::triggered, this, [&](bool checked) {
+        Settings.setTimelineSyncZoomKeyframes(checked);
+    });
+    connect(&Settings, &ShotcutSettings::timelineSyncZoomKeyframesChanged, action, [=]() {
+        action->setChecked(Settings.timelineSyncZoomKeyframes());
+    });
+    Actions.add("timelineSyncZoomKeyframesAction", action);
 
     action = new QAction(tr("No"), this);
     action->setCheckable(true);
@@ -1323,7 +1562,9 @@ void TimelineDock::setupActions()
     });
     Actions.add("timelineZoomFitAction", action);
 
-    action = new QAction(tr("New Generator"), this);
+    action = new QAction(tr("Generate"), this);
+    action->setWhatsThis(
+        "https://forum.shotcut.org/t/user-guide-table-of-contents/43285#p-145073-properties-14");
     icon = QIcon::fromTheme("document-new", QIcon(":/icons/oxygen/32x32/actions/document-new.png"));
     action->setIcon(icon);
     {
@@ -1337,8 +1578,9 @@ void TimelineDock::setupActions()
             }
         }
         if (mltProducers->get_data("glaxnimate")) {
-            menu->addAction(tr("Animation") + " (Glaxnimate)", this, SLOT(addGenerator()))
+            menu->addAction(tr("Drawing/Animation"), this, SLOT(addGenerator()))
                 ->setObjectName("glaxnimate");
+            menu->addAction(tr("Elements"), this, []() { MAIN.onElementsDockTriggered(); });
         }
         if (mltProducers->get_data("noise")) {
             menu->addAction(tr("Noise"), this, SLOT(addGenerator()))->setObjectName("noise");
@@ -1356,11 +1598,18 @@ void TimelineDock::setupActions()
         if (mltProducers->get_data("blipflash")) {
             menu->addAction(tr("Blip Flash"), this, SLOT(addGenerator()))->setObjectName("blipflash");
         }
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (41 << 8))
+        if (mltProducers->get_data("color")) {
+            menu->addAction(tr("Adjustment Clip"), this, SLOT(addGenerator()))
+                ->setObjectName("adjustment");
+        }
+#endif
         action->setMenu(menu);
     }
     Actions.add("timelineNewGenerator", action, windowTitle());
 
     action = new QAction(tr("Record Audio"), this);
+    action->setWhatsThis("https://forum.shotcut.org/t/record-audio-voice-over/33111/1");
     icon = QIcon::fromTheme("audio-input-microphone",
                             QIcon(":/icons/oxygen/32x32/devices/audio-input-microphone.png"));
     action->setIcon(icon);
@@ -1477,6 +1726,18 @@ void TimelineDock::setupActions()
         action->setEnabled(enabled);
     });
     Actions.add("timelineAlignToReferenceAction", action);
+
+    action = new QAction(tr("Audio Mixing Assistant..."), this);
+    connect(action, &QAction::triggered, this, [&]() {
+        if (m_model.trackList().size() > 0)
+            showAudioMixingAssistantDialog();
+        else
+            QMessageBox::information(this,
+                                     tr("Audio Mixing Assistant"),
+                                     tr("Add a track to the timeline to use the Audio Mixing "
+                                        "Assistant."));
+    });
+    Actions.add("timelineAudioMixingAssistantAction", action);
 
     action = new QAction(tr("Apply Copied Filters"), this);
     action->setEnabled(false);
@@ -1726,6 +1987,11 @@ bool TimelineDock::isTransition(int trackIndex, int clipIndex)
                   .toBool();
 }
 
+bool TimelineDock::isEmptyTrack(Mlt::Playlist &playlist)
+{
+    return playlist.count() == 1 && playlist.is_blank(0);
+}
+
 void TimelineDock::onWarnTrackLocked()
 {
     emit showStatusMessage(tr("This track is locked"));
@@ -1734,6 +2000,17 @@ void TimelineDock::onWarnTrackLocked()
 void TimelineDock::emitNonSeekableWarning()
 {
     emit showStatusMessage(tr("You cannot add a non-seekable source."));
+}
+
+void TimelineDock::emitClipExtendStatus(int cappedOut, int requestedOut, int currentOut)
+{
+    if (cappedOut < requestedOut) {
+        if (cappedOut <= currentOut) {
+            emit showStatusMessage(tr("Not enough space to extend the clip"));
+        } else {
+            emit showStatusMessage(tr("Not enough space; clip extended as far as possible"));
+        }
+    }
 }
 
 void TimelineDock::addTrackIfNeeded(int trackIndex, Mlt::Producer *srcTrack)
@@ -1804,7 +2081,8 @@ int TimelineDock::clipCount(int trackIndex) const
         QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(i));
         if (track) {
             Mlt::Playlist playlist(*track);
-            return playlist.count();
+            if (playlist.is_valid())
+                return playlist.count();
         }
     }
     return 0;
@@ -1817,6 +2095,11 @@ void TimelineDock::setCurrentTrack(int currentTrack)
         emit currentTrackChanged();
     }
 }
+
+/*!
+    \qmlproperty int TimelineDock::currentTrack
+    \brief The zero-based index of the currently focused timeline track. Settable.
+*/
 
 int TimelineDock::currentTrack() const
 {
@@ -1848,6 +2131,12 @@ void TimelineDock::setSelection(QList<QPoint> newSelection, int trackIndex, bool
         m_selectionSignalTimer.start();
     }
 }
+
+/*!
+    \qmlproperty list<var> TimelineDock::selection
+    \brief The current clip selection as a list of \c {point} values where \c x is the
+    track index and \c y is the clip index. Settable.
+*/
 
 QVariantList TimelineDock::selectionForJS() const
 {
@@ -1917,11 +2206,22 @@ void TimelineDock::saveAndClearSelection()
     emit selectionChanged();
 }
 
+/*!
+    \qmlmethod void TimelineDock::restoreSelection()
+    \brief Restores the previously saved clip selection.
+*/
+
 void TimelineDock::restoreSelection()
 {
     QList<QPoint> restoredSelection = uuidsToSelection(m_savedSelectionUuids);
     setSelection(restoredSelection, m_savedSelectedTrack, m_savedIsMultitrackSelected);
 }
+
+/*!
+    \qmlmethod list<var> TimelineDock::getGroupForClip(int trackIndex, int clipIndex)
+    \brief Returns the list of all clip coordinates (\c {point} values) in the same group
+    as the clip at (\a trackIndex, \a clipIndex).
+*/
 
 QVariantList TimelineDock::getGroupForClip(int trackIndex, int clipIndex)
 {
@@ -2014,7 +2314,9 @@ void TimelineDock::trimClipAtPlayhead(TrimLocation location, bool ripple)
                                                                trackIndex,
                                                                clipIndex,
                                                                m_position - info->start,
-                                                               ripple));
+                                                               ripple,
+                                                               Settings.timelineRippleAllTracks(),
+                                                               Settings.timelineRippleMarkers()));
         if (ripple)
             setPosition(info->start);
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
@@ -2024,18 +2326,27 @@ void TimelineDock::trimClipAtPlayhead(TrimLocation location, bool ripple)
                                          m_updateCommand->position() + m_position - info->start);
         emit MAIN.serviceInChanged(m_position - info->start, info->producer);
     } else {
-        MAIN.undoStack()->push(
-            new Timeline::TrimClipOutCommand(m_model,
-                                             m_markersModel,
-                                             trackIndex,
-                                             clipIndex,
-                                             info->start + info->frame_count - m_position,
-                                             ripple));
+        int delta = info->start + info->frame_count - m_position;
+        if (!m_model.trimClipOutValid(trackIndex, clipIndex, delta, ripple))
+            return;
+        MAIN.undoStack()->push(new Timeline::TrimClipOutCommand(m_model,
+                                                                m_markersModel,
+                                                                trackIndex,
+                                                                clipIndex,
+                                                                delta,
+                                                                ripple,
+                                                                Settings.timelineRippleAllTracks(),
+                                                                Settings.timelineRippleMarkers()));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, -1);
     }
 }
+
+/*!
+    \qmlmethod void TimelineDock::openProperties()
+    \brief Opens the Properties panel for the currently selected clip. Static method.
+*/
 
 void TimelineDock::openProperties()
 {
@@ -2053,6 +2364,13 @@ void TimelineDock::emitSelectedChanged(const QVector<int> &roles)
 
 void TimelineDock::clearSelectionIfInvalid()
 {
+    if (m_model.isBulkUpdating()) {
+        // Defer until the bulk update (e.g. a multi-step History dock jump)
+        // finishes, rather than redoing this on every intermediate step.
+        m_pendingClearSelectionIfInvalid = true;
+        return;
+    }
+    m_pendingClearSelectionIfInvalid = false;
     QList<QPoint> newSelection;
     foreach (auto clip, selection()) {
         if (clip.x() >= clipCount(clip.y()))
@@ -2060,8 +2378,19 @@ void TimelineDock::clearSelectionIfInvalid()
 
         newSelection << QPoint(clip.x(), clip.y());
     }
-    setSelection(newSelection);
+    setSelection(newSelection, m_selection.selectedTrack, m_selection.isMultitrackSelected);
 }
+
+void TimelineDock::onBulkUpdateFinished()
+{
+    if (m_pendingClearSelectionIfInvalid)
+        clearSelectionIfInvalid();
+}
+
+/*!
+    \qmlmethod void TimelineDock::insertTrack()
+    \brief Inserts a new track of the same type as the current track above it.
+*/
 
 void TimelineDock::insertTrack()
 {
@@ -2069,6 +2398,11 @@ void TimelineDock::insertTrack()
         setSelection();
     MAIN.undoStack()->push(new Timeline::InsertTrackCommand(m_model, currentTrack()));
 }
+
+/*!
+    \qmlmethod void TimelineDock::insertAudioTrack()
+    \brief Inserts a new audio track above the current track.
+*/
 
 void TimelineDock::insertAudioTrack()
 {
@@ -2078,6 +2412,11 @@ void TimelineDock::insertAudioTrack()
         new Timeline::InsertTrackCommand(m_model, currentTrack(), AudioTrackType));
 }
 
+/*!
+    \qmlmethod void TimelineDock::insertVideoTrack()
+    \brief Inserts a new video track above the current track.
+*/
+
 void TimelineDock::insertVideoTrack()
 {
     if (m_selection.selectedTrack != -1)
@@ -2085,6 +2424,11 @@ void TimelineDock::insertVideoTrack()
     MAIN.undoStack()->push(
         new Timeline::InsertTrackCommand(m_model, currentTrack(), VideoTrackType));
 }
+
+/*!
+    \qmlmethod void TimelineDock::removeTrack()
+    \brief Removes the current track (and all its clips) from the timeline.
+*/
 
 void TimelineDock::removeTrack()
 {
@@ -2162,6 +2506,11 @@ void TimelineDock::createShortTracks()
     MAIN.undoStack()->endMacro();
 }
 
+/*!
+    \qmlmethod void TimelineDock::moveTrack(int fromTrackIndex, int toTrackIndex)
+    \brief Moves the track at \a fromTrackIndex to \a toTrackIndex.
+*/
+
 void TimelineDock::moveTrack(int fromTrackIndex, int toTrackIndex)
 {
     const TrackList &trackList = m_model.trackList();
@@ -2180,6 +2529,11 @@ void TimelineDock::moveTrack(int fromTrackIndex, int toTrackIndex)
     MAIN.undoStack()->push(new Timeline::MoveTrackCommand(m_model, fromTrackIndex, toTrackIndex));
     setCurrentTrack(toTrackIndex);
 }
+
+/*!
+    \qmlmethod void TimelineDock::moveTrackUp()
+    \brief Moves the current track one position upward.
+*/
 
 void TimelineDock::moveTrackUp()
 {
@@ -2211,6 +2565,11 @@ void TimelineDock::moveTrackUp()
     setCurrentTrack(trackIndex - 1);
 }
 
+/*!
+    \qmlmethod void TimelineDock::moveTrackDown()
+    \brief Moves the current track one position downward.
+*/
+
 void TimelineDock::moveTrackDown()
 {
     int trackIndex = currentTrack();
@@ -2241,6 +2600,12 @@ void TimelineDock::moveTrackDown()
     setCurrentTrack(trackIndex + 1);
 }
 
+/*!
+    \qmlmethod bool TimelineDock::mergeClipWithNext(int trackIndex, int clipIndex, bool dryrun)
+    \brief Merges the clip at \a clipIndex with the following clip on \a trackIndex.
+    If \a dryrun is \c true the merge is validated but not applied; returns \c true when valid.
+*/
+
 bool TimelineDock::mergeClipWithNext(int trackIndex, int clipIndex, bool dryrun)
 {
     if (dryrun)
@@ -2251,13 +2616,24 @@ bool TimelineDock::mergeClipWithNext(int trackIndex, int clipIndex, bool dryrun)
     return true;
 }
 
+int TimelineDock::limitClipOut(
+    Mlt::Playlist &playlist, int clipIndex, int in, int frameCount, int out)
+{
+    if (!Settings.timelineRipple() && (clipIndex + 1) < playlist.count()) {
+        if (playlist.is_blank(clipIndex + 1))
+            out = qMin(out, in + frameCount - 1 + playlist.clip_length(clipIndex + 1));
+        else
+            out = qMin(out, in + frameCount - 1);
+    }
+    return out;
+}
+
 void TimelineDock::onProducerChanged(Mlt::Producer *after)
 {
     int trackIndex = currentTrack();
     if (trackIndex < 0 || selection().isEmpty() || !m_updateCommand || !after || !after->is_valid())
         return;
-    if (!selection().isEmpty())
-        trackIndex = selection().first().y();
+    trackIndex = selection().first().y();
     if (isTrackLocked(trackIndex)) {
         emit warnTrackLocked(trackIndex);
         return;
@@ -2284,15 +2660,9 @@ void TimelineDock::onProducerChanged(Mlt::Producer *after)
                 int length = qRound(info->length * speedRatio);
                 int in = qMin(qRound(info->frame_in * speedRatio), length - 1);
                 int out = qMin(qRound(info->frame_out * speedRatio), length - 1);
-                if (!Settings.timelineRipple() && (clipIndex + 1) < playlist.count()) {
-                    // limit the out point to what fits before the next clip
-                    if (playlist.is_blank(clipIndex + 1)) {
-                        out = qMin(out,
-                                   in + info->frame_count - 1 + playlist.clip_length(clipIndex + 1));
-                    } else {
-                        out = qMin(out, in + info->frame_count - 1);
-                    }
-                }
+                int uncappedOut = out;
+                out = limitClipOut(playlist, clipIndex, in, info->frame_count, out);
+                emitClipExtendStatus(out, uncappedOut, info->frame_out);
                 after->set_in_and_out(in, out);
                 // Adjust filters.
                 MLT.adjustClipFilters(*after,
@@ -2308,17 +2678,9 @@ void TimelineDock::onProducerChanged(Mlt::Producer *after)
                 int lengthDelta = newLength - oldLength;
                 if (lengthDelta != 0) {
                     int in = after->get_in();
-                    int out = after->get_out();
-                    if (!Settings.timelineRipple() && (clipIndex + 1) < playlist.count()) {
-                        // limit the out point to what fits before the next clip
-                        if (playlist.is_blank(clipIndex + 1)) {
-                            out = qMin(out,
-                                       in + info->frame_count - 1
-                                           + playlist.clip_length(clipIndex + 1));
-                        } else {
-                            out = qMin(out, in + info->frame_count - 1);
-                        }
-                    }
+                    int requestedOut = after->get_out();
+                    int out = limitClipOut(playlist, clipIndex, in, info->frame_count, requestedOut);
+                    emitClipExtendStatus(out, requestedOut, info->frame_out);
                     after->set_in_and_out(in, out);
                     // Adjust filters.
                     MLT.adjustClipFilters(*after,
@@ -2328,6 +2690,26 @@ void TimelineDock::onProducerChanged(Mlt::Producer *after)
                                           -lengthDelta,
                                           0);
                 }
+            } else if (after->property_exists(kNewFrameOutProperty)) {
+                int requestedNewOut = qMin(after->get_int(kNewFrameOutProperty),
+                                           after->get_length() - 1);
+                int in = info->frame_in;
+                int newOut
+                    = limitClipOut(playlist, clipIndex, in, info->frame_count, requestedNewOut);
+                emitClipExtendStatus(newOut, requestedNewOut, info->frame_out);
+                if (newOut == info->frame_out && requestedNewOut > info->frame_out) {
+                    // No space to extend; skip creating an undo command
+                    return;
+                }
+                // Adjust filters.
+                MLT.adjustClipFilters(*after,
+                                      info->frame_in,
+                                      info->frame_out,
+                                      0,
+                                      info->frame_out - newOut,
+                                      0);
+                after->set_in_and_out(in, newOut);
+                resetRippleAll = false;
             } else {
                 after->set_in_and_out(info->frame_in, info->frame_out);
             }
@@ -2335,11 +2717,16 @@ void TimelineDock::onProducerChanged(Mlt::Producer *after)
     }
     QString xmlAfter = MLT.XML(after);
     m_updateCommand->setXmlAfter(xmlAfter);
-    if (resetRippleAll)
-        m_updateCommand->setRippleAllTracks(false);
+    m_updateCommand->setRipple(Settings.timelineRipple(),
+                               !resetRippleAll && Settings.timelineRippleAllTracks());
     setSelection(); // clearing selection prevents a crash
     MAIN.undoStack()->push(m_updateCommand.release());
 }
+
+/*!
+    \qmlmethod int TimelineDock::addAudioTrack()
+    \brief Appends a new audio track and returns its track index.
+*/
 
 int TimelineDock::addAudioTrack()
 {
@@ -2349,6 +2736,11 @@ int TimelineDock::addAudioTrack()
     return m_model.trackList().size() - 1;
 }
 
+/*!
+    \qmlmethod int TimelineDock::addVideoTrack()
+    \brief Appends a new video track and returns its track index.
+*/
+
 int TimelineDock::addVideoTrack()
 {
     if (m_selection.selectedTrack != -1)
@@ -2357,6 +2749,11 @@ int TimelineDock::addVideoTrack()
     return 0;
 }
 
+/*!
+    \qmlmethod void TimelineDock::alignSelectedClips()
+    \brief Aligns selected clips to a common track using audio analysis.
+*/
+
 void TimelineDock::alignSelectedClips()
 {
     auto selection = selectionUuids();
@@ -2364,6 +2761,17 @@ void TimelineDock::alignSelectedClips()
     AlignAudioDialog dialog(tr("Align To Reference Track"), &m_model, selection, this);
     dialog.exec();
     restoreSelection();
+}
+
+/*!
+    \qmlmethod void TimelineDock::showAudioMixingAssistantDialog()
+    \brief Shows the Audio Mixing Assistant wizard for leveling and ducking tracks.
+*/
+
+void TimelineDock::showAudioMixingAssistantDialog()
+{
+    AudioMixingAssistantDialog dialog(tr("Audio Mixing Assistant"), &m_model, this);
+    dialog.exec();
 }
 
 void TimelineDock::applyCopiedFiltersToSelectdClips()
@@ -2388,11 +2796,15 @@ void TimelineDock::applyCopiedFiltersToSelectdClips()
 
 void TimelineDock::onShowFrame(const SharedFrame &frame)
 {
-    if (m_ignoreNextPositionChange) {
-        m_ignoreNextPositionChange = false;
-    } else if (MLT.isMultitrack() && m_position != frame.get_position() && m_model.tractor()) {
-        m_position = qMin(frame.get_position(), m_model.tractor()->get_length());
-        emit positionChanged(m_position);
+    if (MLT.isMultitrack() && m_model.tractor()) {
+        m_model.updateTrackGains(frame.get_position());
+        m_model.updateTrackAudioLevels(frame);
+        if (m_ignoreNextPositionChange) {
+            m_ignoreNextPositionChange = false;
+        } else if (m_position != frame.get_position()) {
+            m_position = qMin(frame.get_position(), m_model.tractor()->get_length());
+            emit positionChanged(m_position);
+        }
     }
 }
 
@@ -2400,6 +2812,8 @@ void TimelineDock::onSeeked(int position)
 {
     if (MLT.isMultitrack() && m_position != position) {
         m_position = qMin(position, m_model.tractor()->get_length());
+        m_model.updateTrackGains(m_position);
+        m_model.clearTrackAudioLevels();
         emit positionChanged(m_position);
     }
 }
@@ -2408,6 +2822,11 @@ static bool isSystemClipboardValid(const QString &xml)
 {
     return MLT.isMltXml(xml) && MAIN.isClipboardNewer() && !xml.contains(kShotcutFiltersClipboard);
 }
+
+/*!
+    \qmlmethod void TimelineDock::append(int trackIndex)
+    \brief Appends the current source clip to the track at \a trackIndex.
+*/
 
 void TimelineDock::append(int trackIndex)
 {
@@ -2440,6 +2859,8 @@ void TimelineDock::append(int trackIndex)
                 durationDialog.setDuration(MLT.profile().fps() * 5);
                 if (durationDialog.exec() == QDialog::Accepted) {
                     producer.set_in_and_out(0, durationDialog.duration() - 1);
+                } else {
+                    return;
                 }
             } else {
                 ProxyManager::generateIfNotExists(producer);
@@ -2461,6 +2882,8 @@ void TimelineDock::append(int trackIndex)
             Mlt::ClipInfo info;
             MAIN.undoStack()->beginMacro(tr("Append multiple to timeline"));
             Mlt::Controller::RefreshBlocker blocker;
+            QMap<int, Timeline::GroupCommand *> groupCommands;
+            QMap<int, int> groupClipCounts;
 
             // Loop over each source track
             for (int mltTrackIndex = 0; mltTrackIndex < tractor.count(); mltTrackIndex++) {
@@ -2468,14 +2891,24 @@ void TimelineDock::append(int trackIndex)
                 if (srcTrack) {
                     const auto trackIndex = currentTrack() + mltTrackIndex;
                     addTrackIfNeeded(trackIndex, srcTrack.get());
+                    PendingTransitionState pendingTransition;
 
                     // Insert the clips for this track
                     Mlt::Playlist playlist(*srcTrack);
                     for (int mltClipIndex = 0; mltClipIndex < playlist.count(); mltClipIndex++) {
                         if (!playlist.is_blank(mltClipIndex)) {
                             playlist.clip_info(mltClipIndex, &info);
+                            if (isTransitionClipboardClip(info)) {
+                                beginPendingTransition(pendingTransition, info);
+                                continue;
+                            }
                             Mlt::Producer clip(info.producer);
-                            clip.set_in_and_out(info.frame_in, info.frame_out);
+                            const bool matchesPendingRight
+                                = matchesPendingTransitionRight(pendingTransition, clip);
+                            applyTransitionAwareInOut(clip,
+                                                      info,
+                                                      matchesPendingRight,
+                                                      pendingTransition.rightIn);
                             bool lastClip = mltTrackIndex == tractor.count() - 1
                                             && mltClipIndex == playlist.count() - 1;
                             MAIN.undoStack()->push(new Timeline::AppendCommand(m_model,
@@ -2483,8 +2916,50 @@ void TimelineDock::append(int trackIndex)
                                                                                MLT.XML(&clip),
                                                                                false,
                                                                                lastClip));
+
+                            if (pendingTransition.duration > 0) {
+                                const int rightClipIndex = clipCount(trackIndex) - 1;
+                                const int leftClipIndex = rightClipIndex - 1;
+                                if (matchesPendingRight && leftClipIndex >= 0 && rightClipIndex >= 0
+                                    && !isBlank(trackIndex, leftClipIndex)
+                                    && !isBlank(trackIndex, rightClipIndex)
+                                    && !isTransition(trackIndex, leftClipIndex)
+                                    && !isTransition(trackIndex, rightClipIndex)
+                                    && m_model.addTransitionByTrimOutValid(trackIndex,
+                                                                           leftClipIndex,
+                                                                           -pendingTransition
+                                                                                .duration)) {
+                                    MAIN.undoStack()->push(
+                                        new Timeline::AddTransitionByTrimOutCommand(m_model,
+                                                                                    trackIndex,
+                                                                                    leftClipIndex,
+                                                                                    -pendingTransition
+                                                                                         .duration,
+                                                                                    0));
+                                }
+                                clearPendingTransition(pendingTransition);
+                            }
+                            // AppendCommand executed immediately; record group membership
+                            if (info.cut && info.cut->property_exists(kShotcutGroupProperty)) {
+                                int group = info.cut->get_int(kShotcutGroupProperty);
+                                int clipIndex = clipCount(trackIndex) - 1;
+                                if (clipIndex >= 0 && !isBlank(trackIndex, clipIndex)) {
+                                    if (!groupCommands.contains(group))
+                                        groupCommands[group] = new Timeline::GroupCommand(m_model);
+                                    groupCommands[group]->addToGroup(trackIndex, clipIndex);
+                                    groupClipCounts[group]++;
+                                }
+                            }
                         }
                     }
+                }
+            }
+            // Push a GroupCommand for each copied group that has at least two clips.
+            for (auto it = groupCommands.constBegin(); it != groupCommands.constEnd(); ++it) {
+                if (groupClipCounts.value(it.key()) >= 2) {
+                    MAIN.undoStack()->push(it.value());
+                } else {
+                    delete it.value();
                 }
             }
             MAIN.undoStack()->endMacro();
@@ -2492,6 +2967,8 @@ void TimelineDock::append(int trackIndex)
 
         } else {
             if (m_model.trackList().size() == 0) {
+                if (Settings.timelineAutoAddTracks())
+                    addAudioTrack();
                 addVideoTrack();
             }
 
@@ -2507,7 +2984,24 @@ void TimelineDock::append(int trackIndex)
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
+    \brief Removes the clip at (\a trackIndex, \a clipIndex) causing downstream clips to shift
+    earlier by the clip duration (ripple).
+    If \a ignoreTransition is \c true, adjacent transitions are not affected.
+*/
+
 void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
+{
+    removeWithRipplePolicy(trackIndex,
+                           clipIndex,
+                           ignoreTransition,
+                           Settings.timelineRippleAllTracks(),
+                           Settings.timelineRippleMarkers());
+}
+
+void TimelineDock::removeWithRipplePolicy(
+    int trackIndex, int clipIndex, bool ignoreTransition, bool rippleAllTracks, bool rippleMarkers)
 {
     if (!m_model.trackList().count())
         return;
@@ -2521,8 +3015,12 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
     if (!ignoreTransition && isTransition(trackIndex, clipIndex)) {
         MAIN.undoStack()->beginMacro(tr("Ripple delete transition"));
         auto info = m_model.getClipInfo(trackIndex, clipIndex);
-        MAIN.undoStack()->push(
-            new Timeline::RemoveCommand(m_model, m_markersModel, trackIndex, clipIndex));
+        MAIN.undoStack()->push(new Timeline::RemoveCommand(m_model,
+                                                           m_markersModel,
+                                                           trackIndex,
+                                                           clipIndex,
+                                                           rippleAllTracks,
+                                                           rippleMarkers));
         if (clipIndex > 0 && info->producer && info->producer->is_valid()) {
             // verify the clip after belongs to transition
             Mlt::Tractor transition(*info->producer);
@@ -2534,7 +3032,9 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                        trackIndex,
                                                                        clipIndex,
                                                                        -info->frame_count,
-                                                                       true));
+                                                                       true,
+                                                                       rippleAllTracks,
+                                                                       rippleMarkers));
             // verify the clip before belongs to transition
             transitionClip.reset(transition.track(0));
             neighborClip = producerForClip(trackIndex, clipIndex - 1);
@@ -2544,19 +3044,42 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                         trackIndex,
                                                                         clipIndex - 1,
                                                                         -info->frame_count,
-                                                                        true));
+                                                                        true,
+                                                                        rippleAllTracks,
+                                                                        rippleMarkers));
         }
         MAIN.undoStack()->endMacro();
     } else {
         Mlt::Producer clip = producerForClip(trackIndex, clipIndex);
         if (clip.is_valid()) {
-            MAIN.undoStack()->push(
-                new Timeline::RemoveCommand(m_model, m_markersModel, trackIndex, clipIndex));
+            MAIN.undoStack()->push(new Timeline::RemoveCommand(m_model,
+                                                               m_markersModel,
+                                                               trackIndex,
+                                                               clipIndex,
+                                                               rippleAllTracks,
+                                                               rippleMarkers));
         }
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
+    \brief Lifts (removes content from) the clip at (\a trackIndex, \a clipIndex),
+    leaving a blank of the same duration. If \a ignoreTransition is \c true, adjacent
+    transitions are not affected.
+*/
+
 void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
+{
+    liftWithRipplePolicy(trackIndex,
+                         clipIndex,
+                         ignoreTransition,
+                         Settings.timelineRippleAllTracks(),
+                         Settings.timelineRippleMarkers());
+}
+
+void TimelineDock::liftWithRipplePolicy(
+    int trackIndex, int clipIndex, bool ignoreTransition, bool rippleAllTracks, bool rippleMarkers)
 {
     if (!m_model.trackList().count())
         return;
@@ -2591,7 +3114,9 @@ void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
                                                     trackIndex,
                                                     clipIndex + (clipBefore.is_blank() ? 0 : 1),
                                                     -duration,
-                                                    false));
+                                                    false,
+                                                    rippleAllTracks,
+                                                    rippleMarkers));
             // verify the clip before belongs to transition
             transitionClip.reset(transition.track(0));
             if (duration < info->frame_count)
@@ -2602,7 +3127,9 @@ void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                         trackIndex,
                                                                         clipIndex - 1,
                                                                         -duration,
-                                                                        false));
+                                                                        false,
+                                                                        rippleAllTracks,
+                                                                        rippleMarkers));
         } else {
             MAIN.undoStack()->push(new Timeline::LiftCommand(m_model, trackIndex, clipIndex));
         }
@@ -2617,6 +3144,42 @@ void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
         }
     }
 }
+
+/*!
+    \qmlmethod bool TimelineDock::split(int trackIndex, int clipIndex, int position)
+    \brief Splits the clip at (\a trackIndex, \a clipIndex) at the absolute timeline
+    frame \a position. Returns \c true if the split was performed.
+*/
+
+bool TimelineDock::split(int trackIndex, int clipIndex, int position)
+{
+    if (!m_model.trackList().count() || trackIndex < 0 || clipIndex < 0)
+        return false;
+    if (isTrackLocked(trackIndex)) {
+        emit warnTrackLocked(trackIndex);
+        return false;
+    }
+    if (isBlank(trackIndex, clipIndex))
+        return false;
+    if (isTransition(trackIndex, clipIndex)) {
+        emit showStatusMessage(tr("You cannot split a transition."));
+        return false;
+    }
+    auto info = m_model.getClipInfo(trackIndex, clipIndex);
+    if (!info || position <= info->start || position >= info->start + info->frame_count)
+        return false;
+    setSelection(); // Avoid filter views becoming out of sync
+    std::vector<int> tracks{trackIndex};
+    std::vector<int> clips{clipIndex};
+    MAIN.undoStack()->push(new Timeline::SplitCommand(m_model, tracks, clips, position));
+    return true;
+}
+
+/*!
+    \qmlmethod void TimelineDock::removeSelection(bool withCopy)
+    \brief Removes all selected clips. If \a withCopy is \c true, the clips are
+    copied to the clipboard before removal (cut).
+*/
 
 void TimelineDock::removeSelection(bool withCopy)
 {
@@ -2656,6 +3219,11 @@ void TimelineDock::removeSelection(bool withCopy)
         MAIN.undoStack()->endMacro();
 }
 
+/*!
+    \qmlmethod void TimelineDock::liftSelection()
+    \brief Removes all selected clips, replacing them with blanks.
+*/
+
 void TimelineDock::liftSelection()
 {
     if (isTrackLocked(currentTrack())) {
@@ -2678,6 +3246,11 @@ void TimelineDock::liftSelection()
         MAIN.undoStack()->endMacro();
 }
 
+/*!
+    \qmlmethod void TimelineDock::incrementCurrentTrack(int by)
+    \brief Moves the current track focus up or down by \a by tracks.
+*/
+
 void TimelineDock::incrementCurrentTrack(int by)
 {
     int newTrack = currentTrack();
@@ -2688,12 +3261,22 @@ void TimelineDock::incrementCurrentTrack(int by)
     setCurrentTrack(newTrack);
 }
 
+/*!
+    \qmlmethod void TimelineDock::selectTrackHead(int trackIndex)
+    \brief Selects the track and its header of the track at \a trackIndex.
+*/
+
 void TimelineDock::selectTrackHead(int trackIndex)
 {
     if (trackIndex >= 0) {
         setSelection(QList<QPoint>(), trackIndex);
     }
 }
+
+/*!
+    \qmlmethod void TimelineDock::selectMultitrack()
+    \brief Selects the timeline output, deselecting any clips.
+*/
 
 void TimelineDock::selectMultitrack()
 {
@@ -2705,6 +3288,11 @@ static void insertSorted(std::vector<T> &vec, T const &item)
 {
     vec.insert(std::upper_bound(vec.begin(), vec.end(), item), item);
 }
+
+/*!
+    \qmlmethod void TimelineDock::copy(int trackIndex, int clipIndex)
+    \brief Copies the clip at (\a trackIndex, \a clipIndex) to the clipboard.
+*/
 
 void TimelineDock::copy(int trackIndex, int clipIndex)
 {
@@ -2737,6 +3325,15 @@ void TimelineDock::copy(int trackIndex, int clipIndex)
             auto info = m_model.getClipInfo(a.y(), a.x());
             if (info)
                 minStart = std::min(minStart, info->start);
+        }
+        // Count how many selected clips belong to each group (only copy group
+        // membership when at least two members of the same group are selected).
+        QMap<int, int> groupCounts;
+        for (auto &a : selected) {
+            auto clipInfo = m_model.getClipInfo(a.y(), a.x());
+            if (clipInfo && clipInfo->cut && clipInfo->cut->property_exists(kShotcutGroupProperty)) {
+                groupCounts[clipInfo->cut->get_int(kShotcutGroupProperty)]++;
+            }
         }
         // Create the tracks
         Mlt::Tractor tractor(MLT.profile());
@@ -2774,6 +3371,17 @@ void TimelineDock::copy(int trackIndex, int clipIndex)
                         sourcePlaylist.clip_info(clipIndex, &info);
                         playlist.blank(info.start - prevEnd - 1);
                         playlist.append(*info.producer, info.frame_in, info.frame_out);
+                        // Carry the group property onto the new playlist entry's cut
+                        // so it is serialised into the clipboard XML.
+                        if (info.cut && info.cut->property_exists(kShotcutGroupProperty)) {
+                            int group = info.cut->get_int(kShotcutGroupProperty);
+                            if (groupCounts.value(group) >= 2) {
+                                QScopedPointer<Mlt::Producer> newCut(
+                                    playlist.get_clip(playlist.count() - 1));
+                                if (newCut)
+                                    newCut->set(kShotcutGroupProperty, group);
+                            }
+                        }
                         prevEnd = info.start + info.frame_count;
                     }
                 }
@@ -2803,23 +3411,16 @@ void TimelineDock::emitSelectedFromSelection()
         auto info = m_model.getClipInfo(trackIndex, clipIndex);
         if (!info)
             continue;
+        const auto filterRange = m_model.getClipFilterRange(trackIndex, clipIndex, *info);
+        info->producer->set(kFilterInProperty, filterRange.first);
+        info->producer->set(kFilterOutProperty, filterRange.second);
         auto info2 = m_model.getClipInfo(trackIndex, clipIndex - 1);
         if (info2 && info2->producer && info2->producer->is_valid()
             && info2->producer->get(kShotcutTransitionProperty)) {
             // Factor in a transition left of the clip.
-            info->producer->set(kFilterInProperty, info->frame_in - info2->frame_count);
             info->producer->set(kPlaylistStartProperty, info2->start);
         } else {
-            info->producer->set(kFilterInProperty, info->frame_in);
             info->producer->set(kPlaylistStartProperty, info->start);
-        }
-        info2 = m_model.getClipInfo(trackIndex, clipIndex + 1);
-        if (info2 && info2->producer && info2->producer->is_valid()
-            && info2->producer->get(kShotcutTransitionProperty)) {
-            // Factor in a transition right of the clip.
-            info->producer->set(kFilterOutProperty, info->frame_out + info2->frame_count);
-        } else {
-            info->producer->set(kFilterOutProperty, info->frame_out);
         }
         info->producer
             ->set(kMultitrackItemProperty,
@@ -2959,8 +3560,12 @@ void TimelineDock::onRowsMoved(
     // Clear the selection and reload the model to trigger reset of the selected clips in the UI
     QList<QPoint> newSelection;
     setSelection(newSelection);
-    model()->reload(true);
 }
+
+/*!
+    \qmlmethod void TimelineDock::detachAudio(int trackIndex, int clipIndex)
+    \brief Detaches the audio of the clip at (\a trackIndex, \a clipIndex) to an audio track.
+*/
 
 void TimelineDock::detachAudio(int trackIndex, int clipIndex)
 {
@@ -2985,6 +3590,11 @@ void TimelineDock::detachAudio(int trackIndex, int clipIndex)
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::selectAll()
+    \brief Selects all clips on all tracks.
+*/
+
 void TimelineDock::selectAll()
 {
     QList<QPoint> selection;
@@ -2996,6 +3606,11 @@ void TimelineDock::selectAll()
     }
     setSelection(selection);
 }
+
+/*!
+    \qmlmethod void TimelineDock::selectAllOnCurrentTrack()
+    \brief Selects all clips on the current track.
+*/
 
 void TimelineDock::selectAllOnCurrentTrack()
 {
@@ -3015,6 +3630,12 @@ void TimelineDock::onProducerModified()
     // The clip name may have changed.
     emitSelectedChanged(QVector<int>() << MultitrackModel::NameRole << MultitrackModel::CommentRole);
 }
+
+/*!
+    \qmlmethod void TimelineDock::replace(int trackIndex, int clipIndex, string xml)
+    \brief Replaces the clip at (\a trackIndex, \a clipIndex) with the producer described by \a xml.
+    If \a xml is empty, uses the current source clip.
+*/
 
 void TimelineDock::replace(int trackIndex, int clipIndex, const QString &xml)
 {
@@ -3048,6 +3669,11 @@ void TimelineDock::replace(int trackIndex, int clipIndex, const QString &xml)
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::createOrEditMarker()
+    \brief Creates a new marker at the playhead, or opens the edit dialog if one already exists there.
+*/
+
 void TimelineDock::createOrEditMarker()
 {
     if (!m_model.trackList().count() || MLT.producer()->get_length() <= 1)
@@ -3059,6 +3685,11 @@ void TimelineDock::createOrEditMarker()
     }
     createMarker();
 }
+
+/*!
+    \qmlmethod void TimelineDock::createOrEditSelectionMarker()
+    \brief Creates a range marker spanning the current clip selection, or edits the existing one.
+*/
 
 void TimelineDock::createOrEditSelectionMarker()
 {
@@ -3091,6 +3722,11 @@ void TimelineDock::createOrEditSelectionMarker()
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::createMarker()
+    \brief Creates a new marker at the current playhead position.
+*/
+
 void TimelineDock::createMarker()
 {
     if (!m_model.trackList().count() || MLT.producer()->get_length() <= 1)
@@ -3108,6 +3744,11 @@ void TimelineDock::createMarker()
     emit showStatusMessage(tr("Added marker: \"%1\". Hold %2 and drag to create a range")
                                .arg(marker.text, QmlApplication::OS() == "macOS" ? "⌘" : "Ctrl"));
 }
+
+/*!
+    \qmlmethod void TimelineDock::editMarker(int markerIndex)
+    \brief Opens the edit dialog for the marker at \a markerIndex.
+*/
 
 void TimelineDock::editMarker(int markerIndex)
 {
@@ -3128,6 +3769,11 @@ void TimelineDock::editMarker(int markerIndex)
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::deleteMarker(int markerIndex)
+    \brief Deletes the marker at \a markerIndex, or the marker at the playhead if \a markerIndex is \c -1.
+*/
+
 void TimelineDock::deleteMarker(int markerIndex)
 {
     if (markerIndex < 0) {
@@ -3138,6 +3784,11 @@ void TimelineDock::deleteMarker(int markerIndex)
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::seekNextMarker()
+    \brief Seeks the playhead to the next marker after the current position.
+*/
+
 void TimelineDock::seekNextMarker()
 {
     int nextPos = m_markersModel.nextMarkerPosition(m_position);
@@ -3146,6 +3797,11 @@ void TimelineDock::seekNextMarker()
         emit markerSeeked(m_markersModel.markerIndexForPosition(nextPos));
     }
 }
+
+/*!
+    \qmlmethod void TimelineDock::seekPrevMarker()
+    \brief Seeks the playhead to the previous marker before the current position.
+*/
 
 void TimelineDock::seekPrevMarker()
 {
@@ -3163,10 +3819,22 @@ void TimelineDock::onFilterModelChanged()
     }
 }
 
+/*!
+    \qmlmethod void TimelineDock::trimClipIn(bool ripple)
+    \brief Trims the in-point of the clip under the playhead to the current time position.
+    If \a ripple is \c true, downstream clips shift accordingly.
+*/
+
 void TimelineDock::trimClipIn(bool ripple)
 {
     trimClipAtPlayhead(TimelineDock::TrimInPoint, ripple);
 }
+
+/*!
+    \qmlmethod void TimelineDock::trimClipOut(bool ripple)
+    \brief Trims the out-point of the clip under the playhead to the current time position.
+    If \a ripple is \c true, downstream clips shift accordingly.
+*/
 
 void TimelineDock::trimClipOut(bool ripple)
 {
@@ -3241,6 +3909,8 @@ void TimelineDock::handleDrop(int trackIndex, int position, QString xmlOrUrls)
                         durationDialog.setDuration(MLT.profile().fps() * 5);
                         if (durationDialog.exec() == QDialog::Accepted) {
                             producer->set_in_and_out(0, durationDialog.duration() - 1);
+                        } else {
+                            continue;
                         }
                     } else {
                         ProxyManager::generateIfNotExists(*producer);
@@ -3275,6 +3945,7 @@ void TimelineDock::handleDrop(int trackIndex, int position, QString xmlOrUrls)
 void TimelineDock::insertOrOverwriteDrop(int trackIndex, int position, const QString &xml)
 {
     auto autoAddTracks = Settings.timelineAutoAddTracks();
+    auto emptyTimeline = m_model.trackList().size() == 0;
     Settings.setTimelineAutoAddTracks(false);
     if (Settings.timelineRipple()) {
         insert(trackIndex, position, xml, false);
@@ -3284,6 +3955,8 @@ void TimelineDock::insertOrOverwriteDrop(int trackIndex, int position, const QSt
     Settings.setTimelineAutoAddTracks(autoAddTracks);
     if (autoAddTracks) {
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        if (emptyTimeline)
+            addAudioTrack();
         m_model.checkForEmptyTracks(trackIndex);
     }
 }
@@ -3332,6 +4005,7 @@ void TimelineDock::freezeFrame()
         info->frame_out = info->frame_in + fps - 1;
         p.set("length", p.frames_to_time(qRound(MLT.profile().fps() * 3600 * 4), mlt_time_clock));
         p.set_in_and_out(info->frame_in, info->frame_out);
+        MLT.adjustFilters(p);
 
         Mlt::Link link("timeremap");
         link.set_profile(MLT.profile());
@@ -3372,30 +4046,116 @@ void TimelineDock::onLoopChanged(int start, int end)
     emit loopChanged();
 }
 
+/*!
+    \qmlmethod void TimelineDock::setTrackName(int trackIndex, string value)
+    \brief Renames the track at \a trackIndex to \a value.
+*/
+
 void TimelineDock::setTrackName(int trackIndex, const QString &value)
 {
     MAIN.undoStack()->push(new Timeline::NameTrackCommand(m_model, trackIndex, value));
 }
+
+/*!
+    \qmlmethod void TimelineDock::toggleTrackMute(int trackIndex)
+    \brief Toggles mute on the track at \a trackIndex.
+*/
 
 void TimelineDock::toggleTrackMute(int trackIndex)
 {
     MAIN.undoStack()->push(new Timeline::MuteTrackCommand(m_model, trackIndex));
 }
 
+/*!
+    \qmlmethod void TimelineDock::toggleOtherTracksMute(int trackIndex)
+    \brief Mutes all tracks except \a trackIndex (solo), or unmutes all if already soloed.
+*/
+
+void TimelineDock::toggleOtherTracksMute(int trackIndex)
+{
+    int trackCount = m_model.rowCount();
+    if (trackCount == 1 || trackIndex < 0 || trackIndex >= trackCount) {
+        return;
+    }
+    MAIN.undoStack()->beginMacro(tr("Toggle other tracks mute"));
+    for (int otherTrackIndex = 0; otherTrackIndex < trackCount; otherTrackIndex++) {
+        if (otherTrackIndex != trackIndex) {
+            MAIN.undoStack()->push(new Timeline::MuteTrackCommand(m_model, otherTrackIndex));
+        }
+    }
+    MAIN.undoStack()->endMacro();
+}
+
+bool TimelineDock::setTrackGain(int trackIndex, double gain)
+{
+    if (isTrackLocked(trackIndex)) {
+        emit warnTrackLocked(trackIndex);
+        return false;
+    }
+    if (trackIndex < 0 || trackIndex >= m_model.rowCount())
+        return false;
+
+    MAIN.undoStack()->push(new Timeline::ChangeTrackGainCommand(m_model, trackIndex, gain));
+    emit gainChanged(gain);
+    return true;
+}
+
+/*!
+    \qmlmethod void TimelineDock::toggleTrackHidden(int trackIndex)
+    \brief Toggles visibility of the video track at \a trackIndex.
+*/
+
 void TimelineDock::toggleTrackHidden(int trackIndex)
 {
     MAIN.undoStack()->push(new Timeline::HideTrackCommand(m_model, trackIndex));
 }
+
+/*!
+    \qmlmethod void TimelineDock::toggleOtherTracksHidden(int trackIndex)
+    \brief Hides all video tracks except \a trackIndex, or shows all if already in that state.
+*/
+
+void TimelineDock::toggleOtherTracksHidden(int trackIndex)
+{
+    int trackCount = m_model.rowCount();
+    if (trackCount == 1 || trackIndex < 0 || trackIndex >= trackCount) {
+        return;
+    }
+    MAIN.undoStack()->beginMacro(tr("Toggle other tracks hidden"));
+    for (int otherTrackIndex = 0; otherTrackIndex < trackCount; otherTrackIndex++) {
+        if (otherTrackIndex != trackIndex
+            && m_model.trackList().at(otherTrackIndex).type == VideoTrackType) {
+            MAIN.undoStack()->push(new Timeline::HideTrackCommand(m_model, otherTrackIndex));
+        }
+    }
+    MAIN.undoStack()->endMacro();
+}
+
+/*!
+    \qmlmethod void TimelineDock::setTrackComposite(int trackIndex, bool composite)
+    \brief Sets whether the video track at \a trackIndex composites (\a composite) over lower tracks.
+*/
 
 void TimelineDock::setTrackComposite(int trackIndex, bool composite)
 {
     MAIN.undoStack()->push(new Timeline::CompositeTrackCommand(m_model, trackIndex, composite));
 }
 
+/*!
+    \qmlmethod void TimelineDock::setTrackLock(int trackIndex, bool lock)
+    \brief Locks (\a lock = \c true) or unlocks the track at \a trackIndex.
+*/
+
 void TimelineDock::setTrackLock(int trackIndex, bool lock)
 {
     MAIN.undoStack()->push(new Timeline::LockTrackCommand(m_model, trackIndex, lock));
 }
+
+/*!
+    \qmlmethod bool TimelineDock::moveClip(int fromTrack, int toTrack, int clipIndex, int position, bool ripple)
+    \brief Moves the clip at (\a fromTrack, \a clipIndex) to \a position on \a toTrack.
+    If \a ripple is \c true, downstream clips shift to fill the gap. Returns \c true on success.
+*/
 
 bool TimelineDock::moveClip(int fromTrack, int toTrack, int clipIndex, int position, bool ripple)
 {
@@ -3416,13 +4176,28 @@ bool TimelineDock::moveClip(int fromTrack, int toTrack, int clipIndex, int posit
                                         playlist.get_clip_index_at(position + length - 1))) {
                 return false;
             }
+            if (!ripple && !Settings.timelineAllowTransitions()) {
+                int startIdx = playlist.get_clip_index_at(position);
+                int endIdx = playlist.get_clip_index_at(position + length - 1);
+                for (int idx = startIdx; idx <= endIdx; idx++) {
+                    if (idx >= 0 && idx < playlist.count() && !playlist.is_blank(idx)) {
+                        if (fromTrack == toTrack && idx == clipIndex)
+                            continue;
+                        return false;
+                    }
+                }
+            }
         }
     }
-    if (selection().size() <= 1
+    if (selection().size() <= 1 && Settings.timelineAllowTransitions()
         && m_model.addTransitionValid(fromTrack, toTrack, clipIndex, position, ripple)) {
         emit transitionAdded(fromTrack, clipIndex, position, ripple);
         if (m_updateCommand)
             m_updateCommand->setPosition(toTrack, clipIndex, position);
+    } else if (selection().size() <= 1 && Settings.timelineAllowTransitions()
+               && m_model.transitionOverlapValid(fromTrack, toTrack, clipIndex, position, ripple)) {
+        emit showStatusMessage(tr("You cannot make a transition with an adjustment clip."));
+        return false;
     } else {
         // Check for locked tracks
         auto trackDelta = toTrack - fromTrack;
@@ -3461,7 +4236,15 @@ void TimelineDock::onClipMoved(int fromTrack, int toTrack, int clipIndex, int po
                 }
             }
         }
-        auto command = new Timeline::MoveClipCommand(*this, toTrack - fromTrack, position, ripple);
+        // A move that nets no change has nothing to do or undo.
+        if (toTrack == fromTrack && position == 0)
+            return;
+        auto command = new Timeline::MoveClipCommand(*this,
+                                                     toTrack - fromTrack,
+                                                     position,
+                                                     ripple,
+                                                     Settings.timelineRippleAllTracks(),
+                                                     Settings.timelineRippleMarkers());
         for (const auto &clip : selection()) {
             command->addClip(clip.y(), clip.x());
         }
@@ -3484,7 +4267,7 @@ bool TimelineDock::trimClipIn(
     emit trimStarted();
     if (dynamic_cast<Timeline::RemoveTransitionByTrimInCommand *>(m_trimCommand.get())) {
         if (delta < 0) {
-            // Do not trim past the removed tansition
+            // Do not trim past the removed transition
             return false;
         } else {
             // Untrimming - Restore the transition
@@ -3497,6 +4280,8 @@ bool TimelineDock::trimClipIn(
         }
     }
     if (!ripple && !roll && m_model.addTransitionByTrimInValid(trackIndex, clipIndex, delta)) {
+        if (!Settings.timelineAllowTransitions())
+            return false;
         clipIndex = m_model.addTransitionByTrimIn(trackIndex, clipIndex, delta);
         m_transitionDelta += delta;
         m_trimCommand.reset(new Timeline::AddTransitionByTrimInCommand(*this,
@@ -3541,12 +4326,10 @@ bool TimelineDock::trimClipIn(
     } else if (m_model.trimClipInValid(trackIndex, clipIndex, delta, ripple || roll)) {
         if (!m_undoHelper) {
             m_undoHelper.reset(new UndoHelper(m_model));
-            if (!ripple) {
-                m_undoHelper->setHints(UndoHelper::SkipXML);
-            } else {
+            if (ripple)
                 m_undoHelper->setHints(UndoHelper::RestoreTracks);
-            }
-            m_undoHelper->recordBeforeState();
+            m_undoHelper->recordBeforeState(
+                Settings.timelineRippleAllTracks() ? QSet<int>() : QSet<int>{trackIndex});
         }
         if (roll && delta < 0
             && m_model.trimClipOutValid(trackIndex, clipIndex - 1, -delta, false)) {
@@ -3564,8 +4347,15 @@ bool TimelineDock::trimClipIn(
         }
 
         m_trimDelta += delta;
-        m_trimCommand.reset(new Timeline::TrimClipInCommand(
-            m_model, m_markersModel, trackIndex, oldClipIndex, m_trimDelta, ripple, false));
+        m_trimCommand.reset(new Timeline::TrimClipInCommand(m_model,
+                                                            m_markersModel,
+                                                            trackIndex,
+                                                            oldClipIndex,
+                                                            m_trimDelta,
+                                                            ripple,
+                                                            Settings.timelineRippleAllTracks(),
+                                                            Settings.timelineRippleMarkers(),
+                                                            false));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, m_updateCommand->position() + delta);
@@ -3585,7 +4375,7 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
     emit trimStarted();
     if (dynamic_cast<Timeline::RemoveTransitionByTrimOutCommand *>(m_trimCommand.get())) {
         if (delta < 0) {
-            // Do not trim past the removed tansition
+            // Do not trim past the removed transition
             return false;
         } else {
             // Untrimming - Restore the transition
@@ -3597,6 +4387,8 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
         }
     }
     if (!ripple && !roll && m_model.addTransitionByTrimOutValid(trackIndex, clipIndex, delta)) {
+        if (!Settings.timelineAllowTransitions())
+            return false;
         m_model.addTransitionByTrimOut(trackIndex, clipIndex, delta);
         m_transitionDelta += delta;
         m_trimCommand.reset(new Timeline::AddTransitionByTrimOutCommand(m_model,
@@ -3643,7 +4435,8 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
             m_undoHelper.reset(new UndoHelper(m_model));
             if (!ripple)
                 m_undoHelper->setHints(UndoHelper::SkipXML);
-            m_undoHelper->recordBeforeState();
+            m_undoHelper->recordBeforeState(
+                Settings.timelineRippleAllTracks() ? QSet<int>() : QSet<int>{trackIndex});
         }
         if (roll && delta < 0 && m_model.trimClipInValid(trackIndex, clipIndex + 1, -delta, false)) {
             m_model.trimClipIn(trackIndex, clipIndex + 1, -delta, false, false);
@@ -3654,8 +4447,15 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
         }
 
         m_trimDelta += delta;
-        m_trimCommand.reset(new Timeline::TrimClipOutCommand(
-            m_model, m_markersModel, trackIndex, clipIndex, m_trimDelta, ripple, false));
+        m_trimCommand.reset(new Timeline::TrimClipOutCommand(m_model,
+                                                             m_markersModel,
+                                                             trackIndex,
+                                                             clipIndex,
+                                                             m_trimDelta,
+                                                             ripple,
+                                                             Settings.timelineRippleAllTracks(),
+                                                             Settings.timelineRippleMarkers(),
+                                                             false));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, -1);
@@ -3669,6 +4469,30 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
 
     return true;
 }
+
+bool TimelineDock::resizeTransition(int trackIndex, int clipIndex, int delta)
+{
+    emit trimStarted();
+    if (m_model.resizeTransitionValid(trackIndex, clipIndex, delta)) {
+        m_model.trimTransitionIn(trackIndex, clipIndex - 1, -delta);
+        m_model.trimTransitionOut(trackIndex, clipIndex + 1, -delta);
+        m_trimDelta += delta;
+        m_trimCommand.reset(new Timeline::ResizeTransitionCommand(m_model,
+                                                                  trackIndex,
+                                                                  clipIndex,
+                                                                  m_trimDelta,
+                                                                  false));
+        return true;
+    }
+    return false;
+}
+
+/*!
+    \qmlmethod void TimelineDock::insert(int trackIndex, int position, string xml, bool seek)
+    \brief Inserts the producer described by \a xml at time \a position on \a trackIndex,
+    rippling downstream clips. Pass \c -1 for \a position to use the playhead.
+    If \a seek is \c true, moves the playhead to the end of the inserted clip.
+*/
 
 void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool seek)
 {
@@ -3702,6 +4526,8 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
                 durationDialog.setDuration(MLT.profile().fps() * 5);
                 if (durationDialog.exec() == QDialog::Accepted) {
                     producer.set_in_and_out(0, durationDialog.duration() - 1);
+                } else {
+                    return;
                 }
             } else {
                 ProxyManager::generateIfNotExists(producer);
@@ -3735,24 +4561,104 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
                 if (srcTrack) {
                     const auto trackIndex = currentTrack() + mltTrackIndex;
                     addTrackIfNeeded(trackIndex, srcTrack.get());
+                    PendingTransitionState pendingTransition;
 
                     // Insert the clips for this track
                     Mlt::Playlist playlist(*srcTrack);
                     for (int mltClipIndex = 0; mltClipIndex < playlist.count(); mltClipIndex++) {
                         if (!playlist.is_blank(mltClipIndex)) {
                             playlist.clip_info(mltClipIndex, &info);
+                            if (isTransitionClipboardClip(info)) {
+                                beginPendingTransition(pendingTransition, info);
+                                continue;
+                            }
                             Mlt::Producer clip(info.producer);
-                            clip.set_in_and_out(info.frame_in, info.frame_out);
+                            const bool matchesPendingRight
+                                = matchesPendingTransitionRight(pendingTransition, clip);
+                            applyTransitionAwareInOut(clip,
+                                                      info,
+                                                      matchesPendingRight,
+                                                      pendingTransition.rightIn);
+                            // The right clip is inserted at the start of the transition,
+                            // which restores the original total duration when mixed.
+                            const int insertPosition = position + info.start
+                                                       - (matchesPendingRight
+                                                              ? pendingTransition.duration
+                                                              : 0);
                             bool lastClip = mltTrackIndex == tractor.count() - 1
                                             && mltClipIndex == playlist.count() - 1;
-                            MAIN.undoStack()->push(new Timeline::InsertCommand(m_model,
-                                                                               m_markersModel,
-                                                                               trackIndex,
-                                                                               position + info.start,
-                                                                               MLT.XML(&clip),
-                                                                               lastClip));
+                            MAIN.undoStack()->push(
+                                new Timeline::InsertCommand(m_model,
+                                                            m_markersModel,
+                                                            trackIndex,
+                                                            insertPosition,
+                                                            MLT.XML(&clip),
+                                                            lastClip,
+                                                            Settings.timelineRippleAllTracks(),
+                                                            Settings.timelineRippleMarkers()));
+
+                            if (pendingTransition.duration > 0) {
+                                const int rightClipIndex = clipIndexAtPosition(trackIndex,
+                                                                               insertPosition);
+                                const int leftClipIndex = rightClipIndex - 1;
+                                if (matchesPendingRight && leftClipIndex >= 0 && rightClipIndex >= 0
+                                    && !isBlank(trackIndex, leftClipIndex)
+                                    && !isBlank(trackIndex, rightClipIndex)
+                                    && !isTransition(trackIndex, leftClipIndex)
+                                    && !isTransition(trackIndex, rightClipIndex)
+                                    && m_model.addTransitionByTrimOutValid(trackIndex,
+                                                                           leftClipIndex,
+                                                                           -pendingTransition
+                                                                                .duration)) {
+                                    MAIN.undoStack()->push(
+                                        new Timeline::AddTransitionByTrimOutCommand(m_model,
+                                                                                    trackIndex,
+                                                                                    leftClipIndex,
+                                                                                    -pendingTransition
+                                                                                         .duration,
+                                                                                    0));
+                                }
+                                clearPendingTransition(pendingTransition);
+                            }
                         }
                     }
+                }
+            }
+            // Restore groups: find each inserted clip by position and create GroupCommands.
+            QMap<int, Timeline::GroupCommand *> groupCommands;
+            QMap<int, int> groupClipCounts;
+            for (int mltTrackIndex = 0; mltTrackIndex < tractor.count(); mltTrackIndex++) {
+                QScopedPointer<Mlt::Producer> srcTrack(tractor.track(mltTrackIndex));
+                if (srcTrack) {
+                    const auto destTrackIndex = currentTrack() + mltTrackIndex;
+                    Mlt::Playlist srcPlaylist(*srcTrack);
+                    Mlt::ClipInfo clipInfo;
+                    for (int mltClipIndex = 0; mltClipIndex < srcPlaylist.count(); mltClipIndex++) {
+                        if (!srcPlaylist.is_blank(mltClipIndex)) {
+                            srcPlaylist.clip_info(mltClipIndex, &clipInfo);
+                            if (isTransitionClipboardClip(clipInfo))
+                                continue;
+                            if (clipInfo.cut
+                                && clipInfo.cut->property_exists(kShotcutGroupProperty)) {
+                                int group = clipInfo.cut->get_int(kShotcutGroupProperty);
+                                int destClipIndex = clipIndexAtPosition(destTrackIndex,
+                                                                        position + clipInfo.start);
+                                if (destClipIndex >= 0 && !isBlank(destTrackIndex, destClipIndex)) {
+                                    if (!groupCommands.contains(group))
+                                        groupCommands[group] = new Timeline::GroupCommand(m_model);
+                                    groupCommands[group]->addToGroup(destTrackIndex, destClipIndex);
+                                    groupClipCounts[group]++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (auto it = groupCommands.constBegin(); it != groupCommands.constEnd(); ++it) {
+                if (groupClipCounts.value(it.key()) >= 2) {
+                    MAIN.undoStack()->push(it.value());
+                } else {
+                    delete it.value();
                 }
             }
             MAIN.undoStack()->endMacro();
@@ -3760,6 +4666,8 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
         } else {
             if (m_model.trackList().size() == 0) {
                 position = 0;
+                if (Settings.timelineAutoAddTracks())
+                    addAudioTrack();
                 addVideoTrack();
             }
             MAIN.undoStack()->push(new Timeline::InsertCommand(m_model,
@@ -3767,7 +4675,9 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
                                                                trackIndex,
                                                                position,
                                                                xmlToUse,
-                                                               seek));
+                                                               seek,
+                                                               Settings.timelineRippleAllTracks(),
+                                                               Settings.timelineRippleMarkers()));
         }
         if (m_position < 0) {
             // This happens when pasting in a new session
@@ -3781,6 +4691,16 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
 void TimelineDock::selectClip(int trackIndex, int clipIndex)
 {
     setSelection(QList<QPoint>() << QPoint(clipIndex, trackIndex));
+}
+
+void TimelineDock::setZoomScale(double scale)
+{
+    const double clamped = qBound(0.01, scale, 27.01);
+    if (!m_quickView.rootObject()) {
+        m_model.setScaleFactor(clamped);
+        return;
+    }
+    emit setZoom(std::pow(std::max(0.0, clamped - 0.01), 1.0 / 3.0));
 }
 
 void TimelineDock::onMultitrackClosed()
@@ -3799,6 +4719,13 @@ void TimelineDock::reloadTimelineModels()
     m_markersModel.load(m_model.tractor());
     m_subtitlesModel.load(m_model.tractor());
 }
+
+/*!
+    \qmlmethod void TimelineDock::overwrite(int trackIndex, int position, string xml, bool seek)
+    \brief Overwrites at time \a position on \a trackIndex with the producer described by \a xml.
+    Pass \c -1 for \a position to use the playhead.
+    If \a seek is \c true, moves the playhead to the end of the overwritten region.
+*/
 
 void TimelineDock::overwrite(int trackIndex, int position, const QString &xml, bool seek)
 {
@@ -3832,6 +4759,8 @@ void TimelineDock::overwrite(int trackIndex, int position, const QString &xml, b
                 durationDialog.setDuration(MLT.profile().fps() * 5);
                 if (durationDialog.exec() == QDialog::Accepted) {
                     producer.set_in_and_out(0, durationDialog.duration() - 1);
+                } else {
+                    return;
                 }
             } else {
                 ProxyManager::generateIfNotExists(producer);
@@ -3874,22 +4803,98 @@ void TimelineDock::overwrite(int trackIndex, int position, const QString &xml, b
                 if (srcTrack) {
                     const auto trackIndex = currentTrack() + mltTrackIndex;
                     addTrackIfNeeded(trackIndex, srcTrack.get());
+                    PendingTransitionState pendingTransition;
 
                     // Insert the clips for this track
                     Mlt::Playlist playlist(*srcTrack);
                     for (int mltClipIndex = 0; mltClipIndex < playlist.count(); mltClipIndex++) {
                         if (!playlist.is_blank(mltClipIndex)) {
                             playlist.clip_info(mltClipIndex, &info);
+                            if (isTransitionClipboardClip(info)) {
+                                beginPendingTransition(pendingTransition, info);
+                                continue;
+                            }
                             Mlt::Producer clip(info.producer);
-                            clip.set_in_and_out(info.frame_in, info.frame_out);
-                            MAIN.undoStack()->push(
-                                new Timeline::OverwriteCommand(m_model,
-                                                               trackIndex,
-                                                               position + info.start,
-                                                               MLT.XML(&clip),
-                                                               false));
+                            const bool matchesPendingRight
+                                = matchesPendingTransitionRight(pendingTransition, clip);
+                            applyTransitionAwareInOut(clip,
+                                                      info,
+                                                      matchesPendingRight,
+                                                      pendingTransition.rightIn);
+                            // The right clip is overwritten at the start of the transition,
+                            // which restores the original total duration when mixed.
+                            const int overwritePosition = position + info.start
+                                                          - (matchesPendingRight
+                                                                 ? pendingTransition.duration
+                                                                 : 0);
+                            MAIN.undoStack()->push(new Timeline::OverwriteCommand(m_model,
+                                                                                  trackIndex,
+                                                                                  overwritePosition,
+                                                                                  MLT.XML(&clip),
+                                                                                  false));
+
+                            if (pendingTransition.duration > 0) {
+                                const int rightClipIndex = clipIndexAtPosition(trackIndex,
+                                                                               overwritePosition);
+                                const int leftClipIndex = rightClipIndex - 1;
+                                if (matchesPendingRight && leftClipIndex >= 0 && rightClipIndex >= 0
+                                    && !isBlank(trackIndex, leftClipIndex)
+                                    && !isBlank(trackIndex, rightClipIndex)
+                                    && !isTransition(trackIndex, leftClipIndex)
+                                    && !isTransition(trackIndex, rightClipIndex)
+                                    && m_model.addTransitionByTrimOutValid(trackIndex,
+                                                                           leftClipIndex,
+                                                                           -pendingTransition
+                                                                                .duration)) {
+                                    MAIN.undoStack()->push(
+                                        new Timeline::AddTransitionByTrimOutCommand(m_model,
+                                                                                    trackIndex,
+                                                                                    leftClipIndex,
+                                                                                    -pendingTransition
+                                                                                         .duration,
+                                                                                    0));
+                                }
+                                clearPendingTransition(pendingTransition);
+                            }
                         }
                     }
+                }
+            }
+            // Restore groups: find each overwritten clip by position and create GroupCommands.
+            QMap<int, Timeline::GroupCommand *> groupCommands;
+            QMap<int, int> groupClipCounts;
+            for (int mltTrackIndex = 0; mltTrackIndex < tractor.count(); mltTrackIndex++) {
+                QScopedPointer<Mlt::Producer> srcTrack(tractor.track(mltTrackIndex));
+                if (srcTrack) {
+                    const auto destTrackIndex = currentTrack() + mltTrackIndex;
+                    Mlt::Playlist srcPlaylist(*srcTrack);
+                    Mlt::ClipInfo clipInfo;
+                    for (int mltClipIndex = 0; mltClipIndex < srcPlaylist.count(); mltClipIndex++) {
+                        if (!srcPlaylist.is_blank(mltClipIndex)) {
+                            srcPlaylist.clip_info(mltClipIndex, &clipInfo);
+                            if (isTransitionClipboardClip(clipInfo))
+                                continue;
+                            if (clipInfo.cut
+                                && clipInfo.cut->property_exists(kShotcutGroupProperty)) {
+                                int group = clipInfo.cut->get_int(kShotcutGroupProperty);
+                                int destClipIndex = clipIndexAtPosition(destTrackIndex,
+                                                                        position + clipInfo.start);
+                                if (destClipIndex >= 0 && !isBlank(destTrackIndex, destClipIndex)) {
+                                    if (!groupCommands.contains(group))
+                                        groupCommands[group] = new Timeline::GroupCommand(m_model);
+                                    groupCommands[group]->addToGroup(destTrackIndex, destClipIndex);
+                                    groupClipCounts[group]++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (auto it = groupCommands.constBegin(); it != groupCommands.constEnd(); ++it) {
+                if (groupClipCounts.value(it.key()) >= 2) {
+                    MAIN.undoStack()->push(it.value());
+                } else {
+                    delete it.value();
                 }
             }
             MAIN.undoStack()->endMacro();
@@ -3897,6 +4902,8 @@ void TimelineDock::overwrite(int trackIndex, int position, const QString &xml, b
         } else {
             if (m_model.trackList().size() == 0) {
                 position = 0;
+                if (Settings.timelineAutoAddTracks())
+                    addAudioTrack();
                 addVideoTrack();
             }
             MAIN.undoStack()->push(
@@ -3920,7 +4927,7 @@ void TimelineDock::appendFromPlaylist(Mlt::Playlist *playlist, bool skipProxy, b
             QScopedPointer<Mlt::Producer> producer(m_model.tractor()->track(i));
             if (producer) {
                 Mlt::Playlist track(*producer);
-                if (!(track.count() == 1 && track.is_blank(0))) {
+                if (!isEmptyTrack(track)) {
                     trackIndex = addVideoTrack();
                 }
             }
@@ -3944,6 +4951,7 @@ void TimelineDock::appendFromPlaylist(Mlt::Playlist *playlist, bool skipProxy, b
     }
     disconnect(&m_model, &MultitrackModel::appended, this, &TimelineDock::selectClip);
     auto autoAddTracks = Settings.timelineAutoAddTracks();
+    auto emptyTimeline = m_model.trackList().size() == 0;
     Settings.setTimelineAutoAddTracks(false);
     MAIN.undoStack()->push(
         new Timeline::AppendCommand(m_model, trackIndex, MLT.XML(playlist), skipProxy));
@@ -3953,8 +4961,16 @@ void TimelineDock::appendFromPlaylist(Mlt::Playlist *playlist, bool skipProxy, b
             &TimelineDock::selectClip,
             Qt::QueuedConnection);
     Settings.setTimelineAutoAddTracks(autoAddTracks);
+    if (autoAddTracks && emptyTimeline)
+        addAudioTrack();
     m_model.checkForEmptyTracks(trackIndex);
 }
+
+/*!
+    \qmlmethod bool TimelineDock::changeGain(int trackIndex, int clipIndex, double gain)
+    \brief Sets the audio \a gain of the clip at (\a trackIndex, \a clipIndex).
+    Returns \c true on success.
+*/
 
 bool TimelineDock::changeGain(int trackIndex, int clipIndex, double gain)
 {
@@ -3978,6 +4994,12 @@ bool TimelineDock::changeGain(int trackIndex, int clipIndex, double gain)
     return true;
 }
 
+/*!
+    \qmlmethod void TimelineDock::fadeIn(int trackIndex, int clipIndex, int duration)
+    \brief Sets the fade-in \a duration (frames) for the clip at (\a trackIndex, \a clipIndex).
+    Pass \c -1 for \a clipIndex to use the clip under the playhead.
+*/
+
 void TimelineDock::fadeIn(int trackIndex, int clipIndex, int duration)
 {
     if (isTrackLocked(trackIndex)) {
@@ -3990,6 +5012,12 @@ void TimelineDock::fadeIn(int trackIndex, int clipIndex, int duration)
     MAIN.undoStack()->push(new Timeline::FadeInCommand(m_model, trackIndex, clipIndex, duration));
     emit fadeInChanged(duration);
 }
+
+/*!
+    \qmlmethod void TimelineDock::fadeOut(int trackIndex, int clipIndex, int duration)
+    \brief Sets the fade-out \a duration (frames) for the clip at (\a trackIndex, \a clipIndex).
+    Pass \c -1 for \a clipIndex to use the clip under the playhead.
+*/
 
 void TimelineDock::fadeOut(int trackIndex, int clipIndex, int duration)
 {
@@ -4004,6 +5032,11 @@ void TimelineDock::fadeOut(int trackIndex, int clipIndex, int duration)
     emit fadeOutChanged(duration);
 }
 
+/*!
+    \qmlmethod void TimelineDock::seekPreviousEdit()
+    \brief Seeks the playhead to the nearest edit point (clip boundary) before the current position.
+*/
+
 void TimelineDock::seekPreviousEdit()
 {
     if (!MLT.isMultitrack())
@@ -4017,6 +5050,9 @@ void TimelineDock::seekPreviousEdit()
         QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(i));
         if (track) {
             Mlt::Playlist playlist(*track);
+            // Skip empty tracks (tracks with only one blank clip)
+            if (isEmptyTrack(playlist))
+                continue;
             int clipIndex = playlist.get_clip_index_at(m_position);
             if (clipIndex >= 0 && m_position == playlist.clip_start(clipIndex))
                 --clipIndex;
@@ -4027,6 +5063,11 @@ void TimelineDock::seekPreviousEdit()
     if (newPosition != m_position)
         setPosition(newPosition);
 }
+
+/*!
+    \qmlmethod void TimelineDock::seekNextEdit()
+    \brief Seeks the playhead to the nearest edit point (clip boundary) after the current position.
+*/
 
 void TimelineDock::seekNextEdit()
 {
@@ -4041,6 +5082,9 @@ void TimelineDock::seekNextEdit()
         QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(i));
         if (track) {
             Mlt::Playlist playlist(*track);
+            // Skip empty tracks (tracks with only one blank clip)
+            if (isEmptyTrack(playlist))
+                continue;
             int clipIndex = playlist.get_clip_index_at(m_position) + 1;
             if (clipIndex < playlist.count())
                 newPosition = qMin(newPosition, playlist.clip_start(clipIndex));
@@ -4052,6 +5096,11 @@ void TimelineDock::seekNextEdit()
     if (newPosition != m_position)
         setPosition(newPosition);
 }
+
+/*!
+    \qmlmethod void TimelineDock::seekInPoint(int clipIndex)
+    \brief Seeks the playhead to the in-point of the clip at \a clipIndex on the current track.
+*/
 
 void TimelineDock::seekInPoint(int clipIndex)
 {
@@ -4222,7 +5271,7 @@ void TimelineDock::addGenerator(QWidget *widget)
             auto trackType = (QLatin1String("ToneProducerWidget") == name) ? AudioTrackType
                                                                            : VideoTrackType;
             auto trackIndex = addTrackIfNeeded(trackType);
-            overwrite(trackIndex, -1, MLT.XML(producer), true);
+            overwrite(trackIndex, -1, MLT.XML(producer), false);
             delete producer;
         }
         if (QLatin1String("TextProducerWidget") == name) {
@@ -4256,6 +5305,30 @@ void TimelineDock::addGenerator()
         addGenerator(new CountProducerWidget(this));
     else if (sender()->objectName() == "blipflash")
         addGenerator(new BlipProducerWidget(this));
+    else if (sender()->objectName() == "adjustment")
+        addAdjustmentClip();
+}
+
+void TimelineDock::addAdjustmentClip()
+{
+    auto &profile = MLT.profile();
+    Mlt::Producer producer(profile, "color:0");
+    if (!producer.is_valid())
+        return;
+    producer.set("mlt_image_format", "rgba");
+    producer.set("meta.fx_cut", 1);
+    // Give the dummy clip the profile's media size: filters applied to an
+    // adjustment clip (e.g. Size, Position & Rotate / affine) read
+    // meta.media.width/height from the frame to compute their geometry.
+    // Without them the affine transition gets 0x0 and paints a black mask
+    // over the clips below.
+    producer.set("meta.media.width", profile.width());
+    producer.set("meta.media.height", profile.height());
+    producer.set(kShotcutProducerProperty, "adjustment");
+    producer.set(kShotcutCaptionProperty, tr("Adjustment Clip").toUtf8().constData());
+    MLT.setDurationFromDefault(&producer);
+    auto trackIndex = addTrackIfNeeded(VideoTrackType);
+    overwrite(trackIndex, -1, MLT.XML(&producer), false);
 }
 
 class FindProducersByHashParser : public Mlt::Parser
@@ -4349,15 +5422,20 @@ void TimelineDock::replaceClipsWithHash(const QString &hash, Mlt::Producer &prod
         MAIN.undoStack()->endMacro();
 }
 
+/*!
+    \qmlmethod void TimelineDock::recordAudio()
+    \brief Starts audio recording into the current track at the playhead position.
+*/
+
 void TimelineDock::recordAudio()
 {
     // Get the file name.
-    auto filename = QmlApplication::getNextProjectFile("voiceover.opus");
+    auto filename = QmlApplication::getNextProjectFile("voiceover-.flac");
     if (filename.isEmpty()) {
         QString path = Settings.savePath();
-        path.append("/%1.opus");
+        path.append("/%1.flac");
         path = path.arg(tr("voiceover"));
-        auto nameFilter = tr("Opus (*.opus);;All Files (*)");
+        auto nameFilter = QStringLiteral("FLAC (*.flac);;") + tr("All Files (*)");
         filename = QFileDialog::getSaveFileName(this,
                                                 tr("Record Audio"),
                                                 path,
@@ -4368,8 +5446,8 @@ void TimelineDock::recordAudio()
     if (filename.isEmpty()) {
         return;
     }
-    if (!filename.endsWith(".opus")) {
-        filename += ".opus";
+    if (!filename.endsWith(".flac")) {
+        filename += ".flac";
     }
     auto info = QFileInfo(filename);
     Settings.setSavePath(info.path());
@@ -4458,6 +5536,11 @@ void TimelineDock::onRecordFinished(AbstractJob *, bool success)
 #endif
     }
 }
+
+/*!
+    \qmlmethod void TimelineDock::stopRecording()
+    \brief Stops an in-progress audio recording.
+*/
 
 void TimelineDock::stopRecording()
 {

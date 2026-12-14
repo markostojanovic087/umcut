@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -38,6 +38,7 @@ AudioVectorScopeWidget::AudioVectorScopeWidget()
 {
     LOG_DEBUG() << "begin";
     setMinimumSize(100, 100);
+    setWhatsThis("https://forum.shotcut.org/t/audio-vector-scope/43817/1");
 
     QVBoxLayout *vlayout = new QVBoxLayout(this);
     vlayout->setContentsMargins(0, 0, 0, 0);
@@ -179,7 +180,7 @@ void AudioVectorScopeWidget::refreshScope(const QSize &size, bool full)
         int samples = m_frame.get_audio_samples();
 
         // Find the max value to be used for scaling
-        const int16_t *a = (int16_t *) m_frame.get_audio();
+        const int16_t *a = static_cast<const int16_t *>(m_frame.get_audio(mlt_audio_s16));
         int16_t maxSampleValue = 0;
         for (int s = 0; s < samples; s++) {
             if (std::abs(a[c1]) > maxSampleValue) {
@@ -191,7 +192,7 @@ void AudioVectorScopeWidget::refreshScope(const QSize &size, bool full)
             a += channels;
         }
 
-        a = (int16_t *) m_frame.get_audio();
+        a = static_cast<const int16_t *>(m_frame.get_audio(mlt_audio_s16));
         qreal maxPoint = sqrt(side * side + side * side) / 4;
         qreal scaleFactor = maxPoint / maxSampleValue;
         for (int s = 0; s < samples; s++) {

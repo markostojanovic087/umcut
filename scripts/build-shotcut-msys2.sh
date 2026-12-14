@@ -32,25 +32,25 @@ ENABLE_MOVIT=1
 MOVIT_HEAD=0
 MOVIT_REVISION="origin/shotcut-opengl3"
 FFMPEG_HEAD=0
-FFMPEG_REVISION="origin/release/7.1"
+FFMPEG_REVISION="origin/release/9.1"
 FFMPEG_ADDITIONAL_OPTIONS=
 MLT_HEAD=1
 MLT_REVISION=
 LOG_COLORS=0
 SHOTCUT_HEAD=1
 SHOTCUT_REVISION=
-SHOTCUT_VERSION=$(date '+%y.%m.%d')
+SHOTCUT_VERSION=$(date '+%y.%-m.%-d')
 ENABLE_BIGSH0T=1
 BIGSH0T_HEAD=0
 BIGSH0T_REVISION="710e734512b8975722f0c41f793f28c51a3d2b88"
 DAV1D_HEAD=0
-DAV1D_REVISION="1.5.0"
+DAV1D_REVISION="1.5.1"
 AOM_HEAD=0
-AOM_REVISION="v3.11.0"
+AOM_REVISION="v3.13.1"
 ENABLE_VMAF=1
 VMAF_HEAD=0
 VMAF_REVISION="v3.0.0"
-ENABLE_GLAXNIMATE=1
+ENABLE_GLAXNIMATE=0
 GLAXNIMATE_HEAD=0
 GLAXNIMATE_REVISION="origin/v0.5.4"
 ENABLE_GOPRO2GPX=1
@@ -58,23 +58,25 @@ ENABLE_OPENCV=1
 OPENCV_HEAD=0
 OPENCV_REVISION="origin/4.x"
 OPENCV_CONTRIB_HEAD=0
-OPENCV_CONTRIB_REVISION="4.11.0"
+OPENCV_CONTRIB_REVISION="4.12.0"
 ENABLE_LIBSPATIALAUDIO=1
 LIBSPATIALAUDIO_HEAD=0
-LIBSPATIALAUDIO_REVISION="origin/patch-1"
+LIBSPATIALAUDIO_REVISION="origin/shotcut"
 ENABLE_LADSPA=1
 LADSPA_HEAD=0
 LADSPA_REVISION="origin/shotcut"
 MLT_DISABLE_SOX=0
+# whisper.cpp and llama.cpp are not built from source; whisper-cli and
+# llama-server are deployed from the MSYS2 packages. See deploy().
 ENABLE_WHISPERCPP=1
-WHISPERCPP_HEAD=0
-WHISPERCPP_REVISION="v1.7.4"
+ENABLE_LLAMACPP=1
+ENABLE_RNNOISE=1
+RNNOISE_HEAD=1
+RNNOISE_REVISION=
 NV_CODEC_REVISION="sdk/12.0"
 
 PYTHON_VERSION=$(python3 --version | awk '{split($2, parts, "."); print parts[1] "." parts[2]}')
 PYTHON_VERSION_DLL=$(python3 --version | awk '{split($2, parts, "."); print parts[1]parts[2]}')
-
-QT_VERSION_X64="6.9.1"
 
 ################################################################################
 # Location of config file - if not overridden on command line
@@ -171,31 +173,31 @@ function to_key {
     bigsh0t)
       echo 8
     ;;
-    whisper.cpp)
+    dav1d)
       echo 9
     ;;
-    dav1d)
+    aom)
       echo 10
     ;;
-    aom)
+    vmaf)
       echo 11
     ;;
-    vmaf)
+    glaxnimate)
       echo 12
     ;;
-    glaxnimate)
+    gopro2gpx)
       echo 13
     ;;
-    gopro2gpx)
+    opencv)
       echo 14
     ;;
-    opencv)
+    opencv_contrib)
       echo 15
     ;;
-    opencv_contrib)
+    libspatialaudio)
       echo 16
     ;;
-    libspatialaudio)
+    rnnoise)
       echo 17
     ;;
     *)
@@ -344,17 +346,10 @@ function set_globals {
 
   # Set Qt installation variables.
   test "$TARGET_ARCH" = "" && TARGET_ARCH=${MSYSTEM,,}
-  if [ "$TARGET_ARCH" = "clangarm64" ]; then
-    export QTDIR="$(pkg-config --variable=prefix Qt6Core)"
-    QT_INCLUDE_DIR="$QTDIR/qt6/include"
-    QT_LIB_DIR="$QTDIR/lib"
-    QT_SHARE_DIR="$QTDIR/share/qt6"
-  else
-    export QTDIR="$HOME/Qt/$QT_VERSION_X64/mingw_64"
-    QT_INCLUDE_DIR="$QTDIR/include"
-    QT_LIB_DIR="$QTDIR/lib"
-    QT_SHARE_DIR="$QTDIR"
-  fi
+  export QTDIR="$(pkg-config --variable=prefix Qt6Core)"
+  QT_INCLUDE_DIR="$QTDIR/qt6/include"
+  QT_LIB_DIR="$QTDIR/lib"
+  QT_SHARE_DIR="$QTDIR/share/qt6"
 
   # Set convenience variables.
   if test 1 = "$ACTION_GET" ; then
@@ -378,7 +373,7 @@ function set_globals {
   # Subdirs list, for number of common operations
   # Note, the function to_key depends on this
   if [ -z "$SUBDIRS" ]; then
-    [ "$TARGET_ARCH" = "mingw64" ] && SUBDIRS="AMF nv-codec-headers"
+    [ "$TARGET_ARCH" = "ucrt64" ] && SUBDIRS="AMF nv-codec-headers"
     SUBDIRS="$SUBDIRS aom dav1d FFmpeg"
 
     if test "$ENABLE_MOVIT" = 1 && test "$MOVIT_HEAD" = 1 -o "$MOVIT_REVISION" != ""; then
@@ -408,8 +403,8 @@ function set_globals {
     if test "$ENABLE_LADSPA" = 1 && test "$LADSPA_HEAD" = 1 -o "$LADSPA_REVISION" != ""; then
         SUBDIRS="ladspa-swh $SUBDIRS"
     fi
-    if test "$ENABLE_WHISPERCPP" = 1  && test "$WHISPERCPP_HEAD" = 1 -o "$WHISPERCPP_REVISION" != ""; then
-        SUBDIRS="whisper.cpp $SUBDIRS"
+    if test "$ENABLE_RNNOISE" = 1 ; then
+      SUBDIRS="rnnoise $SUBDIRS"
     fi
     SUBDIRS="$SUBDIRS mlt shotcut"
   fi
@@ -445,15 +440,15 @@ function set_globals {
   REPOLOCS[7]="https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git"
 #  REPOLOCS[8]="https://bitbucket.org/dandennedy/bigsh0t.git"
   REPOLOCS[8]="https://bitbucket.org/leo_sutic/bigsh0t.git"
-  REPOLOCS[9]="https://github.com/ggerganov/whisper.cpp.git"
-  REPOLOCS[10]="https://github.com/videolan/dav1d.git"
-  REPOLOCS[11]="https://aomedia.googlesource.com/aom"
-  REPOLOCS[12]="https://github.com/Netflix/vmaf.git"
-  REPOLOCS[13]="https://gitlab.com/ddennedy/glaxnimate.git"
-  REPOLOCS[14]="https://github.com/ddennedy/gopro2gpx.git"
-  REPOLOCS[15]="https://github.com/opencv/opencv.git"
-  REPOLOCS[16]="https://github.com/opencv/opencv_contrib.git"
-  REPOLOCS[17]="https://github.com/ddennedy/libspatialaudio.git"
+  REPOLOCS[9]="https://github.com/videolan/dav1d.git"
+  REPOLOCS[10]="https://aomedia.googlesource.com/aom"
+  REPOLOCS[11]="https://github.com/Netflix/vmaf.git"
+  REPOLOCS[12]="https://gitlab.com/ddennedy/glaxnimate.git"
+  REPOLOCS[13]="https://github.com/ddennedy/gopro2gpx.git"
+  REPOLOCS[14]="https://github.com/opencv/opencv.git"
+  REPOLOCS[15]="https://github.com/opencv/opencv_contrib.git"
+  REPOLOCS[16]="https://github.com/ddennedy/libspatialaudio.git"
+  REPOLOCS[17]="https://github.com/xiph/rnnoise.git"
 
   # REPOTYPE Array holds the repo types. (Yes, this might be redundant, but easy for me)
   REPOTYPES[0]="git"
@@ -465,6 +460,7 @@ function set_globals {
   REPOTYPES[6]="git"
   REPOTYPES[7]="git"
   REPOTYPES[8]="git"
+  REPOTYPES[9]="git"
   REPOTYPES[9]="git"
   REPOTYPES[10]="git"
   REPOTYPES[11]="git"
@@ -507,37 +503,37 @@ function set_globals {
     REVISIONS[8]="$BIGSH0T_REVISION"
   fi
   REVISIONS[9]=""
-  if test 0 = "$WHISPERCPP_HEAD" -a "$WHISPERCPP_REVISION" ; then
-    REVISIONS[9]="$WHISPERCPP_REVISION"
+  if test 0 = "$DAV1D_HEAD" -a "$DAV1D_REVISION" ; then
+    REVISIONS[9]="$DAV1D_REVISION"
   fi
   REVISIONS[10]=""
-  if test 0 = "$DAV1D_HEAD" -a "$DAV1D_REVISION" ; then
-    REVISIONS[10]="$DAV1D_REVISION"
+  if test 0 = "$AOM_HEAD" -a "$AOM_REVISION" ; then
+    REVISIONS[10]="$AOM_REVISION"
   fi
   REVISIONS[11]=""
-  if test 0 = "$AOM_HEAD" -a "$AOM_REVISION" ; then
-    REVISIONS[11]="$AOM_REVISION"
+  if test 0 = "$VMAF_HEAD" -a "$VMAF_REVISION" ; then
+    REVISIONS[11]="$VMAF_REVISION"
   fi
   REVISIONS[12]=""
-  if test 0 = "$VMAF_HEAD" -a "$VMAF_REVISION" ; then
-    REVISIONS[12]="$VMAF_REVISION"
+  if test 0 = "$GLAXNIMATE_HEAD" -a "$GLAXNIMATE_REVISION" ; then
+    REVISIONS[12]="$GLAXNIMATE_REVISION"
   fi
   REVISIONS[13]=""
-  if test 0 = "$GLAXNIMATE_HEAD" -a "$GLAXNIMATE_REVISION" ; then
-    REVISIONS[13]="$GLAXNIMATE_REVISION"
-  fi
   REVISIONS[14]=""
-  REVISIONS[15]=""
   if test 0 = "$OPENCV_HEAD" -a "$OPENCV_REVISION" ; then
-    REVISIONS[15]="$OPENCV_REVISION"
+    REVISIONS[14]="$OPENCV_REVISION"
+  fi
+  REVISIONS[15]=""
+  if test 0 = "$OPENCV_CONTRIB_HEAD" -a "$OPENCV_CONTRIB_REVISION" ; then
+    REVISIONS[15]="$OPENCV_CONTRIB_REVISION"
   fi
   REVISIONS[16]=""
-  if test 0 = "$OPENCV_CONTRIB_HEAD" -a "$OPENCV_CONTRIB_REVISION" ; then
-    REVISIONS[16]="$OPENCV_CONTRIB_REVISION"
+  if test 0 = "$LIBSPATIALAUDIO_HEAD" -a "$LIBSPATIALAUDIO_REVISION" ; then
+    REVISIONS[16]="$LIBSPATIALAUDIO_REVISION"
   fi
   REVISIONS[17]=""
-  if test 0 = "$LIBSPATIALAUDIO_HEAD" -a "$LIBSPATIALAUDIO_REVISION" ; then
-    REVISIONS[17]="$LIBSPATIALAUDIO_REVISION"
+  if test 0 = "$RNNOISE_HEAD" -a "$RNNOISE_REVISION" ; then
+    REVISIONS[17]="$RNNOISE_REVISION"
   fi
 
   # Figure out the number of cores in the system. Used both by make and startup script
@@ -572,7 +568,7 @@ function set_globals {
   #####
   # ffmpeg
   CONFIG[0]="./configure --prefix=$FINAL_INSTALL_DIR --disable-static --disable-doc --enable-gpl --enable-version3 --enable-shared --enable-runtime-cpudetect $CONFIGURE_DEBUG_FLAG"
-  CONFIG[0]="${CONFIG[0]} --enable-libtheora --enable-libvorbis --enable-libmp3lame --enable-libx264 --enable-libx265 --enable-libvpx --enable-libopus --enable-libvpl --enable-libdav1d --enable-libaom --disable-decoder=libaom_av1 --enable-libsvtav1 --enable-libwebp --enable-libzimg --disable-vulkan --disable-vaapi"
+  CONFIG[0]="${CONFIG[0]} --enable-libtheora --enable-libvorbis --enable-libmp3lame --enable-libx264 --enable-libx265 --enable-libvpx --enable-libopus --enable-libvpl --enable-libdav1d --enable-libaom --disable-decoder=libaom_av1 --enable-libsvtav1 --enable-libwebp --enable-libzimg --enable-vulkan --disable-vaapi --enable-libplacebo"
   [ "$TARGET_ARCH" = "clangarm64" ] && CONFIG[0]="${CONFIG[0]} --cc=clang --cxx=clang++ --arch=aarch64"
   # Add optional parameters
   if [ "$ENABLE_VMAF" = "1" ]; then
@@ -583,7 +579,7 @@ function set_globals {
 
   #####
   # mlt
-  CONFIG[1]="cmake -GNinja -DCMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -DCMAKE_PREFIX_PATH=$QTDIR -DMOD_GDK=OFF -DMOD_GLAXNIMATE_QT6=ON -DMOD_QT=OFF -DMOD_QT6=ON -DMOD_SDL1=OFF -DUSE_VST2=OFF -DMOD_SPATIALAUDIO=ON"
+  CONFIG[1]="cmake -GNinja -DCMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -DCMAKE_PREFIX_PATH=$QTDIR -DMOD_GDK=OFF -DMOD_GLAXNIMATE_QT6=ON -DMOD_PLACEBO=ON -DMOD_SPATIALAUDIO=ON"
   [ "$ENABLE_OPENCV" = "1" ] && CONFIG[1]="${CONFIG[1]} -DMOD_OPENCV=ON"
   if [ "$DEBUG_BUILD" = "1" ]; then
     CONFIG[1]="${CONFIG[1]} -DCMAKE_BUILD_TYPE=RelWithDebInfo"
@@ -591,7 +587,7 @@ function set_globals {
     CONFIG[1]="${CONFIG[1]} -DCMAKE_BUILD_TYPE=Release"
   fi
   CFLAGS_[1]="-I$FINAL_INSTALL_DIR/include $ASAN_CFLAGS $CFLAGS"
-  CXXFLAGS_[1]="${CFLAGS_[1]} -std=c++11 -D_XOPEN_SOURCE=700"
+  CXXFLAGS_[1]="${CFLAGS_[1]} -D_XOPEN_SOURCE=700"
   LDFLAGS_[1]="-L$FINAL_INSTALL_DIR/lib $ASAN_LDFLAGS $LDFLAGS"
   BUILD[1]="ninja -j $MAKEJ"
   INSTALL[1]="ninja install"
@@ -616,6 +612,11 @@ function set_globals {
   #####
   # shotcut
   CONFIG[4]="cmake -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -DCMAKE_PREFIX_PATH=$QTDIR -D SHOTCUT_VERSION=$SHOTCUT_VERSION $CMAKE_DEBUG_FLAG"
+  if [ "$ENABLE_LLAMACPP" = "1" ]; then
+    CONFIG[4]="${CONFIG[4]} -D SHOTCUT_ENABLE_LLAMA_SERVER=ON"
+  else
+    CONFIG[4]="${CONFIG[4]} -D SHOTCUT_ENABLE_LLAMA_SERVER=OFF"
+  fi
   CFLAGS_[4]="$ASAN_CFLAGS $CFLAGS"
   LDFLAGS_[4]="$ASAN_LDFLAGS $LDFLAGS"
   BUILD[4]="ninja -j $MAKEJ"
@@ -647,94 +648,90 @@ function set_globals {
   INSTALL[8]="install -p -c *.dll "$FINAL_INSTALL_DIR"/lib/frei0r-1"
 
   #####
-  # whisper.cpp
-  CONFIG[9]="cmake -B build -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG -D BUILD_SHARED_LIBS=ON -D GGML_NATIVE=OFF -D WHISPER_BUILD_SERVER=OFF -D WHISPER_BUILD_TESTS=OFF"
-  if [ "$TARGET_ARCH" = "clangarm64" ]; then
-    CONFIG[9]="${CONFIG[9]} -D GGML_BLAS=OFF"
+  # dav1d
+  CONFIG[9]="meson setup builddir --prefix=$FINAL_INSTALL_DIR --libdir=$FINAL_INSTALL_DIR/lib"
+  if [ "$DEBUG_BUILD" = "1" ]; then
+    CONFIG[9]="${CONFIG[9]} --buildtype=debug"
   else
-    CONFIG[9]="${CONFIG[9]} -D GGML_AVX2=OFF -D GGML_BLAS=ON -D GGML_BLAS_VENDOR=OpenBLAS"
+    CONFIG[9]="${CONFIG[9]} --buildtype=release"
   fi
   CFLAGS_[9]=$CFLAGS
   LDFLAGS_[9]=$LDFLAGS
-  BUILD[9]="ninja -C build -j $MAKEJ"
-  INSTALL[9]="install_whispercpp"
-
-  #####
-  # dav1d
-  CONFIG[10]="meson setup builddir --prefix=$FINAL_INSTALL_DIR --libdir=$FINAL_INSTALL_DIR/lib"
-  if [ "$DEBUG_BUILD" = "1" ]; then
-    CONFIG[10]="${CONFIG[10]} --buildtype=debug"
-  else
-    CONFIG[10]="${CONFIG[10]} --buildtype=release"
-  fi
-  CFLAGS_[10]=$CFLAGS
-  LDFLAGS_[10]=$LDFLAGS
-  BUILD[10]="build_dav1d"
-  INSTALL[10]="meson install -C builddir"
+  BUILD[9]="build_dav1d"
+  INSTALL[9]="meson install -C builddir"
 
   #####
   # aom
   # Use -DCMAKE_POSITION_INDEPENDENT_CODE=ON if -DBUILD_SHARED_LIBS=1 does not work.
-  CONFIG[11]="cmake -GNinja -DCMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG -DBUILD_SHARED_LIBS=1 -DCONFIG_AV1_DECODER=0 -DENABLE_EXAMPLES=0 -DENABLE_TESTS=0 ../aom"
-  CFLAGS_[11]=$CFLAGS
-  LDFLAGS_[11]=$LDFLAGS
-  BUILD[11]="ninja -j $MAKEJ"
-  INSTALL[11]="ninja install"
+  CONFIG[10]="cmake -GNinja -DCMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG -DBUILD_SHARED_LIBS=1 -DCONFIG_AV1_DECODER=0 -DENABLE_EXAMPLES=0 -DENABLE_TESTS=0 ../aom"
+  CFLAGS_[10]=$CFLAGS
+  LDFLAGS_[10]=$LDFLAGS
+  BUILD[10]="ninja -j $MAKEJ"
+  INSTALL[10]="ninja install"
 
   #####
   # vmaf
-  CONFIG[12]="meson setup libvmaf/build libvmaf --prefix=$FINAL_INSTALL_DIR --libdir=$FINAL_INSTALL_DIR/lib"
+  CONFIG[11]="meson setup libvmaf/build libvmaf --prefix=$FINAL_INSTALL_DIR --libdir=$FINAL_INSTALL_DIR/lib"
   if [ "$DEBUG_BUILD" = "1" ]; then
-    CONFIG[12]="${CONFIG[12]} --buildtype=debug"
+    CONFIG[11]="${CONFIG[11]} --buildtype=debug"
   else
-    CONFIG[12]="${CONFIG[12]} --buildtype=release"
+    CONFIG[11]="${CONFIG[11]} --buildtype=release"
   fi
-  CFLAGS_[12]="$CFLAGS"
-  [ "$TARGET_ARCH" = "clangarm64" ] && LDFLAGS_[12]="$LDFLAGS -lwinpthread"
-  BUILD[12]="ninja -C libvmaf/build -j $MAKEJ"
-  INSTALL[12]="install_vmaf"
+  CFLAGS_[11]="$CFLAGS"
+  # libc++ unqualified swap is ambiguous with svm.cpp's global swap template.
+  [ "$TARGET_ARCH" = "clangarm64" ] && PRECONFIG[11]="patch_vmaf_svm_swap"
+  [ "$TARGET_ARCH" = "clangarm64" ] && LDFLAGS_[11]="$LDFLAGS -lwinpthread"
+  BUILD[11]="ninja -C libvmaf/build -j $MAKEJ"
+  INSTALL[11]="install_vmaf"
 
   #####
   # glaxnimate
-  CONFIG[13]="cmake -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -D Python3_FIND_REGISTRY=NEVER"
-  if [ "$TARGET_ARCH" = "clangarm64" ]; then
-    CONFIG[13]="${CONFIG[13]} -D CMAKE_CXX_FLAGS=-DPYBIND11_EXPORT_EXCEPTION= -D CMAKE_PREFIX_PATH=$FINAL_INSTALL_DIR"
-  else
-    CONFIG[13]="${CONFIG[13]} -D CMAKE_PREFIX_PATH=$QTDIR"
-  fi
+  CONFIG[12]="cmake -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -D Python3_FIND_REGISTRY=NEVER"
+  CONFIG[12]="${CONFIG[12]} -D CMAKE_CXX_FLAGS=-DPYBIND11_EXPORT_EXCEPTION= -D CMAKE_PREFIX_PATH=$FINAL_INSTALL_DIR"
   if [ "$DEBUG_BUILD" = "1" ]; then
-    CONFIG[13]="${CONFIG[13]} -D CMAKE_BUILD_TYPE=RelWithDebInfo"
+    CONFIG[12]="${CONFIG[12]} -D CMAKE_BUILD_TYPE=RelWithDebInfo"
   else
-    CONFIG[13]="${CONFIG[13]} -D CMAKE_BUILD_TYPE=Release"
+    CONFIG[12]="${CONFIG[12]} -D CMAKE_BUILD_TYPE=Release"
   fi
-  CFLAGS_[13]="$ASAN_CFLAGS $CFLAGS"
-  LDFLAGS_[13]="$ASAN_LDFLAGS $LDFLAGS"
-  BUILD[13]="ninja -j $MAKEJ"
-  INSTALL[13]="ninja translations install"
+  CFLAGS_[12]="$ASAN_CFLAGS $CFLAGS"
+  LDFLAGS_[12]="$ASAN_LDFLAGS $LDFLAGS"
+  BUILD[12]="ninja -j $MAKEJ"
+  INSTALL[12]="ninja translations install"
 
   #####
   # gopro2gpx
-  CONFIG[14]="cmake -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG"
-  CFLAGS_[14]="$CFLAGS"
-  LDFLAGS_[14]="$LDFLAGS"
-  BUILD[14]="ninja -j $MAKEJ"
-  INSTALL[14]="install -p -c gopro2gpx $FINAL_INSTALL_DIR"
+  CONFIG[13]="cmake -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG"
+  CFLAGS_[13]="$CFLAGS"
+  LDFLAGS_[13]="$LDFLAGS"
+  BUILD[13]="ninja -j $MAKEJ"
+  INSTALL[13]="install -p -c gopro2gpx $FINAL_INSTALL_DIR"
 
   #####
   # opencv
-  CONFIG[15]="cmake -B build -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -D BUILD_LIST=tracking -D OPENCV_GENERATE_PKGCONFIG=YES -D OPENCV_EXTRA_MODULES_PATH=../opencv_contrib/modules -D WITH_OPENMP=ON $CMAKE_DEBUG_FLAG"
-  CFLAGS_[15]="$CFLAGS"
-  LDFLAGS_[15]="$LDFLAGS"
-  BUILD[15]="ninja -C build -j $MAKEJ"
-  INSTALL[15]="ninja -C build install"
+  CONFIG[14]="cmake -B build -G Ninja -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR -D CMAKE_CXX_STANDARD=14 -D BUILD_LIST=tracking -D OPENCV_GENERATE_PKGCONFIG=YES -D OPENCV_EXTRA_MODULES_PATH=../opencv_contrib/modules -D WITH_OPENMP=ON $CMAKE_DEBUG_FLAG"
+  [ "$TARGET_ARCH" = "clangarm64" ] && CONFIG[14]="${CONFIG[14]} -DWITH_LAPACK=OFF -DWITH_OPENBLAS=OFF"
+  CFLAGS_[14]="$CFLAGS"
+  LDFLAGS_[14]="$LDFLAGS"
+  BUILD[14]="ninja -C build -j $MAKEJ"
+  INSTALL[14]="ninja -C build install"
 
   #####
   # libspatialaudio
-  CONFIG[17]="cmake -G Ninja -B build -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG"
+  CONFIG[16]="cmake -G Ninja -B build -D CMAKE_INSTALL_PREFIX=$FINAL_INSTALL_DIR $CMAKE_DEBUG_FLAG"
+  CFLAGS_[16]="$CFLAGS"
+  LDFLAGS_[16]="$LDFLAGS"
+  BUILD[16]="ninja -C build -j $MAKEJ"
+  INSTALL[16]="install_spatialaudio"
+
+  #####
+  # rnnoise
+  [ ! -e "$SOURCE_DIR"/rnnoise/configure ] && PRECONFIG[17]="./autogen.sh"
+  CONFIG[17]="./configure --prefix=$FINAL_INSTALL_DIR --enable-shared --disable-static"
+  [ "$TARGET_ARCH" = "ucrt64" ] && CONFIG[17]="${CONFIG[17]}  --enable-x86-rtcd"
   CFLAGS_[17]="$CFLAGS"
   LDFLAGS_[17]="$LDFLAGS"
-  BUILD[17]="ninja -C build -j $MAKEJ"
-  INSTALL[17]="install_spatialaudio"
+  BUILD[17]="make -j$MAKEJ"
+  INSTALL[17]="make install"
 }
 
 function build_dav1d {
@@ -762,6 +759,13 @@ function install_ladspa-swh {
   cmd install -p -c .libs/*.dll "$FINAL_INSTALL_DIR"/lib/ladspa
 }
 
+# v3.0.0 svm.cpp declares a global swap() template. libc++ instantiates
+# std::vector from that file and an unqualified swap is then ambiguous.
+function patch_vmaf_svm_swap {
+  cmd sed -i -E 's/(^|[^[:alnum:]_])swap\(/\1svm_swap(/g' libvmaf/src/svm.cpp \
+    || die "Unable to patch libvmaf svm.cpp"
+}
+
 function install_vmaf {
   cmd ninja install -C libvmaf/build || die "Unable to install $1"
   cmd install -d "$FINAL_INSTALL_DIR"/share/vmaf
@@ -771,11 +775,7 @@ function install_vmaf {
 function install_spatialaudio {
   cmd ninja -C build install || die "Unable to install $1"
   cmd sed -i "s,-I/${TARGET_ARCH}/include,," "$FINAL_INSTALL_DIR"/lib/pkgconfig/spatialaudio.pc
-}
-
-function install_whispercpp {
-  cmd ninja -C build install
-  cmd install -p -c build/bin/whisper-cli.exe $FINAL_INSTALL_DIR/bin
+  cmd install -p -c build/libspatialaudio.dll $FINAL_INSTALL_DIR
 }
 
 ######################################################################
@@ -906,15 +906,19 @@ function get_subproject {
           if test 0 != $? ; then
               # Found git repo
               debug "Found git repo, will update"
-
-              if ! git diff-index --quiet ${REVISION:-master}; then
-                  die "git repository has local changes, aborting checkout. Consider disabling ACTION_GET in your build config if you want to compile with these changes"
-              fi
-
               feedback_status "Pulling git sources for $1"
               cmd git reset --hard || die "Unable to reset git tree for $1"
-              cmd git checkout master || die "Unable to git checkout master"
-              cmd git --no-pager pull $REPOLOC master || die "Unable to git pull sources for $1"
+              if [ "$1" = "rubberband" ]; then
+                MAIN_GIT_BRANCH=default
+              elif [ "$1" = "bigsh0t" ]; then
+                MAIN_GIT_BRANCH=main
+              elif [ "$1" = "opencv" ]; then
+                MAIN_GIT_BRANCH=5.x
+              else
+                MAIN_GIT_BRANCH=master
+              fi
+              cmd git checkout $MAIN_GIT_BRANCH || die "Unable to git checkout $MAIN_GIT_BRANCH"
+              cmd git --no-pager pull $REPOLOC $MAIN_GIT_BRANCH || die "Unable to git pull sources for $1"
               cmd git checkout $REVISION || die "Unable to git checkout $REVISION"
           else
               # A dir with the expected name, but not a git repo, bailing out
@@ -930,6 +934,17 @@ function get_subproject {
           cmd git checkout --recurse-submodules $REVISION || die "Unable to git checkout $REVISION"
           [ "$SDK" = "1" -a "shotcut" != "$1" -a "mlt" != "$1" ] && cmd rm -rf .git
       fi
+
+      # Apply FFmpeg patch from the shotcut subproject
+      if test "shotcut" = "$1" ; then
+           PATCH_FILE="$SOURCE_DIR/shotcut/scripts/ffmpeg9-hwcontext_d3d11va.patch"
+           if test -f "$PATCH_FILE" ; then
+               feedback_status "Applying FFmpeg patch"
+               cmd cd "$SOURCE_DIR/FFmpeg" || die "Unable to change to directory $SOURCE_DIR/FFmpeg"
+               cmd patch -p1 -i "$PATCH_FILE" || die "Unable to apply patch $PATCH_FILE for $1"
+               feedback_status "Done applying patch for $1"
+           fi
+       fi
   elif test "svn" = "$REPOTYPE" ; then
       # Create subdir if not exist
       if test ! -d "$1" ; then
@@ -1212,7 +1227,6 @@ function deploy
     cmd mv bin/ffplay.exe .
     cmd mv bin/ffprobe.exe .
     cmd mv bin/glaxnimate.exe .
-    cmd mv bin/whisper-cli.exe .
     cmd rm -rf bin include etc man manifest src *.txt
     cmd rm lib/*
     cmd rm -rf lib/cmake lib/pkgconfig lib/gdk-pixbuf-2.0 lib/glib-2.0 lib/gtk-2.0
@@ -1227,38 +1241,47 @@ function deploy
 
   log Copying some libs from Qt
   if [ "$DEBUG_BUILD" != "1" -o "$SDK" = "1" ]; then
-    cmd cp -p "$QTDIR"/bin/Qt6{Charts,Core,Core5Compat,Gui,Multimedia,Network,OpenGL,OpenGLWidgets,Qml,QmlMeta,QmlModels,QmlWorkerScript,Quick,QuickControls2*,QuickDialogs2,QuickDialogs2QuickImpl,QuickDialogs2Utils,QuickLayouts,QuickTemplates2,QuickWidgets,Sql,Svg,SvgWidgets,UiTools,Widgets,Xml}.dll .
+    cmd cp -p "$QTDIR"/bin/Qt6{Charts,Concurrent,Core,Gui,Multimedia,MultimediaQuick,Network,OpenGL,OpenGLWidgets,Qml,QmlMeta,QmlModels,QmlWorkerScript,Quick,QuickControls2*,QuickDialogs2,QuickDialogs2QuickImpl,QuickDialogs2Utils,QuickLayouts,QuickShapes,QuickTemplates2,QuickWidgets,Sql,Svg,SvgWidgets,UiTools,WebSockets,Widgets,Xml}.dll .
   fi
 
-  for lib in *.dll; do
-    bundle_dlls "$lib"
-  done
-  for lib in lib/{frei0r-1,ladspa,mlt}/*.dll; do
-    bundle_dlls "$lib"
-  done
-  bundle_dlls glaxnimate.exe
-  # for good measure
+  if [ "$ENABLE_GLAXNIMATE" = "1" ]; then
+    bundle_dlls glaxnimate.exe
+    log Copying some DLLs and python libraries for Glaxnimate
+    cmd cp -p /${TARGET_ARCH}/bin/libpython${PYTHON_VERSION}.dll python${PYTHON_VERSION_DLL}.dll
+    cmd cp -p "$SOURCE_DIR"/glaxnimate/external/Qt-Color-Widgets/libQtColorWidgets.dll .
+    cmd mkdir -p share/glaxnimate/glaxnimate/pythonhome/lib/python
+    cmd cp -r /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/*.py \
+              /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/lib-dynload/* \
+              /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/{json,collections,encodings,logging,urllib} \
+        share/glaxnimate/glaxnimate/pythonhome/lib/python
+  fi
+
+  if [ "$ENABLE_WHISPERCPP" = "1" ]; then
+    log Deploying whisper-cli from the MSYS2 whisper.cpp package
+    cmd cp -p /$TARGET_ARCH/bin/whisper-cli.exe .
+  fi
+  if [ "$ENABLE_LLAMACPP" = "1" ]; then
+    log Deploying llama-server from the MSYS2 llama.cpp package
+    cmd cp -p /$TARGET_ARCH/bin/llama-server.exe .
+  fi
+  if [ "$ENABLE_WHISPERCPP" = "1" -o "$ENABLE_LLAMACPP" = "1" ]; then
+    # One set of ggml backends shared by whisper-cli and llama-server. They
+    # are loaded at runtime, so bundle_dlls cannot discover them with ldd.
+    cmd cp -p /$TARGET_ARCH/bin/ggml-cpu*.dll .
+    [ -e /$TARGET_ARCH/bin/ggml-vulkan.dll ] && cmd cp -p /$TARGET_ARCH/bin/ggml-vulkan.dll .
+  fi
+
   for lib in $(find -name '*.dll' -or -name '*.exe'); do
     bundle_dlls "$lib"
   done
 
-  log Copying some DLLs and python libraries for Glaxnimate
-  cmd cp -p /${TARGET_ARCH}/bin/libpython${PYTHON_VERSION}.dll python${PYTHON_VERSION_DLL}.dll
-  cmd cp -p "$SOURCE_DIR"/glaxnimate/external/Qt-Color-Widgets/libQtColorWidgets.dll .
-  cmd mkdir -p share/glaxnimate/glaxnimate/pythonhome/lib/python
-  cmd cp -r /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/*.py \
-            /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/lib-dynload/* \
-            /${TARGET_ARCH}/lib/python${PYTHON_VERSION}/{json,collections,encodings,logging,urllib} \
-      share/glaxnimate/glaxnimate/pythonhome/lib/python
-
   log Copying some libs from mlt-prebuilt
   cmd cp -p "$HOME"/bin/*.dll .
-  cmd cp -p "$QTDIR"/bin/d3dcompiler_47.dll .
 
-  log Copying some libs from msys2
-  cmd cp -p /${TARGET_ARCH}/bin/libcrypto-3.dll .
   if [ "$TARGET_ARCH" = "clangarm64" ]; then
-    cmd cp -p /${TARGET_ARCH}/bin/{libjasper.dll,libjpeg-8.dll,libmng-2.dll,liblcms2-2.dll,libtiff-6.dll,libjbig-0.dll,libdeflate.dll,libLerc.dll,libunwind.dll,libwebpdemux-2.dll,libcairo-2.dll,libfontconfig-1.dll,libpixman-1-0.dll,libxml2-16.dll,libomp.dll,libebur128.dll,libsamplerate-0.dll,librubberband-2.dll,libsox-3.dll,libopencore-amrnb-0.dll,libvo-amrwbenc-0.dll,libFLAC.dll,libltdl-7.dll,libgsm.dll,libmad-0.dll,libao-4.dll,libid3tag-0.dll,libtwolame-0.dll,libvorbisfile-3.dll,libwavpack-1.dll,libsndfile-1.dll,libopencore-amrwb-0.dll,libmpg123-0.dll,libopusfile-0.dll,libmysofa.dll,libvidstab.dll,libexpat-1.dll,liblz4.dll,libfftw3f-3.dll} .
+    log Copying some libs from msys2
+    cmd cp -p /${TARGET_ARCH}/bin/{libcrypto-3-arm64.dll,libjasper.dll,libjpeg-8.dll,libmng-2.dll,liblcms2-2.dll,libtiff-6.dll,libjbig-0.dll,libdeflate.dll,libLerc.dll,libunwind.dll,libwebpdemux-2.dll,libcairo-2.dll,libfontconfig-1.dll,libpixman-1-0.dll,libxml2-16.dll,libomp.dll,libebur128.dll,libsamplerate-0.dll,librubberband-3.dll,libsox-3.dll,libopencore-amrnb-0.dll,libvo-amrwbenc-0.dll,libFLAC.dll,libltdl-7.dll,libgsm.dll,libmad-0.dll,libao-4.dll,libid3tag-0.dll,libtwolame-0.dll,libvorbisfile-3.dll,libwavpack-1.dll,libsndfile-1.dll,libopencore-amrwb-0.dll,libmpg123-0.dll,libopusfile-0.dll,libmysofa.dll,libvidstab.dll,libexpat-1.dll,liblz4.dll,libfftw3f-3.dll,liblilv-0.dll,libserd-0.dll,libsord-0.dll,libsratom-0.dll,libzix-0.dll,SDL3.dll} .
+    # possibly needed on ucrt64: libcrypto-3-x64.dll,liblz4.dll,libunwind.dll
   fi
   if [ "$DEBUG_BUILD" = "1" -o "$SDK" = "1" ]; then
     [ "$TARGET_ARCH" != "clangarm64" ] && cmd cp -p "$SOURCE_DIR"/shotcut/drmingw/x64/bin/*.{dll,yes} .
@@ -1286,7 +1309,7 @@ function deploy
     done
   done
   cmd mkdir -p lib/qml
-  cmd cp -pr "$QT_SHARE_DIR"/qml/{Qt,QtCore,QtQml,QtQuick} lib/qml
+  cmd cp -pr "$QT_SHARE_DIR"/qml/{Qt,QtCore,QtMultimedia,QtQml,QtQuick} lib/qml
   cmd cp -pr "$QT_SHARE_DIR"/translations/qt_*.qm share/translations
   cmd cp -pr "$QT_SHARE_DIR"/translations/qtbase_*.qm share/translations
 

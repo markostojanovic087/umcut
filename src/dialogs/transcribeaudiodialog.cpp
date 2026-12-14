@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -42,9 +42,6 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTreeView>
-
-static const QString WHISPER_MODEL_EXTENSION_URL = QStringLiteral(
-    "https://check.shotcut.org/whispermodel.qml");
 
 // List of supported languages from whispercpp
 static const std::vector<const char *> whisperLanguages = {
@@ -138,9 +135,14 @@ TranscribeAudioDialog::TranscribeAudioDialog(const QString &trackName, QWidget *
     grid->addWidget(m_nonspoken, 4, 0, Qt::AlignRight);
     grid->addWidget(new QLabel(tr("Include non-spoken sounds")), 4, 1, Qt::AlignLeft);
 
+    m_useGpu = new QCheckBox(this);
+    m_useGpu->setCheckState(Settings.whisperUseGpu() ? Qt::Checked : Qt::Unchecked);
+    grid->addWidget(m_useGpu, 5, 0, Qt::AlignRight);
+    grid->addWidget(new QLabel(tr("Use GPU")), 5, 1, Qt::AlignLeft);
+
     QLabel *tracksLabel = new QLabel(tr("Tracks with speech"));
     tracksLabel->setToolTip(tr("Select tracks that contain speech to be transcribed."));
-    grid->addWidget(tracksLabel, 5, 0, Qt::AlignRight);
+    grid->addWidget(tracksLabel, 6, 0, Qt::AlignRight);
     m_trackList = new QListWidget(this);
     m_trackList->setSelectionMode(QAbstractItemView::NoSelection);
     m_trackList->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContentsOnFirstShow);
@@ -172,7 +174,7 @@ TranscribeAudioDialog::TranscribeAudioDialog(const QString &trackName, QWidget *
             }
         }
     }
-    grid->addWidget(m_trackList, 5, 1, Qt::AlignLeft);
+    grid->addWidget(m_trackList, 6, 1, Qt::AlignLeft);
 
     // The config section is a single widget with a unique grid layout inside of it.
     // The config section is hidden by hiding the config widget (and the layout it contains)
@@ -237,14 +239,6 @@ TranscribeAudioDialog::TranscribeAudioDialog(const QString &trackName, QWidget *
     });
     configLayout->addWidget(modelBrowseButton, 2, 2, Qt::AlignLeft);
 
-    // Update Model button
-    QPushButton *updateModelsButton = new QPushButton(tr("Refresh Models"), this);
-    connect(updateModelsButton,
-            &QAbstractButton::clicked,
-            this,
-            &TranscribeAudioDialog::refreshModels);
-    configLayout->addWidget(updateModelsButton, 3, 1, Qt::AlignLeft);
-
     // List of models
     m_table = new QTreeView();
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -272,9 +266,9 @@ TranscribeAudioDialog::TranscribeAudioDialog(const QString &trackName, QWidget *
             this,
             &TranscribeAudioDialog::showModelContextMenu);
 
-    configLayout->addWidget(m_table, 4, 0, 1, 3);
+    configLayout->addWidget(m_table, 3, 0, 1, 3);
 
-    grid->addWidget(m_configWidget, 6, 0, 1, 2);
+    grid->addWidget(m_configWidget, 7, 0, 1, 2);
 
     // Add a button box to the dialog
     m_buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -294,7 +288,7 @@ TranscribeAudioDialog::TranscribeAudioDialog(const QString &trackName, QWidget *
         m_configWidget->setVisible(false);
     }
     m_buttonBox->addButton(configButton, QDialogButtonBox::ActionRole);
-    grid->addWidget(m_buttonBox, 7, 0, 1, 2);
+    grid->addWidget(m_buttonBox, 8, 0, 1, 2);
     connect(m_buttonBox,
             SIGNAL(clicked(QAbstractButton *)),
             this,
@@ -321,6 +315,7 @@ void TranscribeAudioDialog::onButtonClicked(QAbstractButton *button)
 {
     QDialogButtonBox::ButtonRole role = m_buttonBox->buttonRole(button);
     if (role == QDialogButtonBox::AcceptRole) {
+        Settings.setWhisperUseGpu(m_useGpu->checkState() == Qt::Checked);
         LOG_DEBUG() << "Accept";
         accept();
     } else if (role == QDialogButtonBox::RejectRole) {
@@ -378,6 +373,11 @@ bool TranscribeAudioDialog::includeNonspoken()
     return m_nonspoken->checkState() == Qt::Checked;
 }
 
+bool TranscribeAudioDialog::useGpu()
+{
+    return m_useGpu->checkState() == Qt::Checked;
+}
+
 void TranscribeAudioDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
@@ -397,7 +397,6 @@ void TranscribeAudioDialog::showEvent(QShowEvent *event)
     qDialog.setWindowModality(QmlApplication::dialogModality());
     int result = qDialog.exec();
     if (result == QMessageBox::Yes) {
-        refreshModels(false);
         int index = m_model.getStandardIndex();
         downloadModel(index);
         setCurrentModel(index);
@@ -405,39 +404,13 @@ void TranscribeAudioDialog::showEvent(QShowEvent *event)
     }
 }
 
-void TranscribeAudioDialog::refreshModels(bool report)
-{
-    QString localDst = QmlExtension::appDir(QmlExtension::WHISPER_ID)
-                           .absoluteFilePath(QmlExtension::extensionFileName("whisper"));
-    FileDownloadDialog dlDialog(tr("Refresh Models"), this);
-    dlDialog.setSrc(WHISPER_MODEL_EXTENSION_URL);
-    dlDialog.setDst(localDst);
-    if (dlDialog.start() && report) {
-        m_model.load(QmlExtension::WHISPER_ID);
-        QMessageBox qDialog(QMessageBox::Information,
-                            tr("Refresh Models"),
-                            tr("Models refreshed"),
-                            QMessageBox::Ok,
-                            this);
-        qDialog.setWindowModality(QmlApplication::dialogModality());
-        qDialog.exec();
-    } else if (report) {
-        QMessageBox qDialog(QMessageBox::Critical,
-                            tr("Refresh Models"),
-                            tr("Failed to refresh models"),
-                            QMessageBox::Ok,
-                            this);
-        qDialog.setWindowModality(QmlApplication::dialogModality());
-        qDialog.exec();
-    }
-}
-
 void TranscribeAudioDialog::downloadModel(int index)
 {
     FileDownloadDialog dlDialog(tr("Download Model"), this);
-    dlDialog.setSrc(m_model.url(index));
-    dlDialog.setDst(m_model.localPath(index));
-    dlDialog.start();
+    dlDialog.start(m_model.url(index),
+                   m_model.localPath(index),
+                   m_model.sha256(index),
+                   QStringLiteral("huggingface.co"));
 }
 
 void TranscribeAudioDialog::setCurrentModel(int index)

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2022 Meltytech, LLC
+ * Copyright (c) 2015-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -66,6 +66,7 @@ AudioWaveformScopeWidget::AudioWaveformScopeWidget()
     setAutoFillBackground(true);
     setMinimumSize(100, 100);
     setMouseTracking(true);
+    setWhatsThis("https://forum.shotcut.org/t/audio-waveform-scope/12920/1");
     LOG_DEBUG() << "end";
 }
 
@@ -110,7 +111,7 @@ void AudioWaveformScopeWidget::refreshScope(const QSize &size, bool full)
 
     if (m_frame.is_valid() && m_frame.get_audio_samples() > 0) {
         int samples = m_frame.get_audio_samples();
-        int16_t *audio = (int16_t *) m_frame.get_audio();
+        const int16_t *audio = static_cast<const int16_t *>(m_frame.get_audio(mlt_audio_s16));
         int waveAmplitude = graphHeight(size, m_channels, m_graphTopPadding) / 2;
         qreal scaleFactor = (qreal) waveAmplitude / (qreal) MAX_AMPLITUDE;
 
@@ -256,7 +257,7 @@ void AudioWaveformScopeWidget::mouseMoveEvent(QMouseEvent *event)
 
     int channels = m_frame.get_audio_channels();
     int samples = m_frame.get_audio_samples();
-    int16_t *audio = (int16_t *) m_frame.get_audio();
+    const int16_t *audio = static_cast<const int16_t *>(m_frame.get_audio(mlt_audio_s16));
     if (samples < 10 || channels < 1)
         return;
 

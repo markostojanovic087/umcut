@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2024 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -61,6 +61,7 @@ public:
         trackOnlyMaskBit = 1 << 6,
         outputOnlyMaskBit = 1 << 7,
         reverseMaskBit = 1 << 8,
+        needsVulkanMaskBit = 1 << 9,
     };
 
     explicit MetadataModel(QObject *parent = 0);
@@ -70,6 +71,7 @@ public:
     void add(QmlMetadata *data);
     Q_INVOKABLE QmlMetadata *get(int row) const;
     QmlMetadata *getFromSource(int index) const;
+    void setHidden(const QString &objectName, bool hidden);
     Q_INVOKABLE void saveFilterSet(const QString &name);
     Q_INVOKABLE void deleteFilterSet(const QString &name);
     MetadataFilter filter() const { return m_filter; }
@@ -118,6 +120,7 @@ public:
     QmlMetadata *get(int index) const;
     QList<QmlMetadata *> &list() { return m_list; }
     void remove(int index);
+    void setHidden(const QString &objectName, bool hidden);
 
 private:
     typedef QList<QmlMetadata *> MetadataList;

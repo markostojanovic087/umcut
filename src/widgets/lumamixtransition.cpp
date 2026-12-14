@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2023 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -102,19 +102,35 @@ LumaMixTransition::LumaMixTransition(Mlt::Producer &producer, QWidget *parent)
     ui->previewCheckBox->setChecked(Settings.timelinePreviewTransition());
     m_preview = new ProducerPreviewWidget(MLT.profile().dar(), 180);
     m_preview->setLooping(false);
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         m_preview->showText(tr("Preview Not Available"));
     ui->horizontalLayout->addWidget(m_preview, 0, Qt::AlignCenter);
     connect(this, SIGNAL(modified()), this, SLOT(startPreview()), Qt::QueuedConnection);
     ui->getCustomLabel->setText(
         QString::fromLatin1("<a href=\"https://shotcut.org/resources/#transitions\">%1</a>")
             .arg(ui->getCustomLabel->text()));
+    updateDuration();
 }
 
 LumaMixTransition::~LumaMixTransition()
 {
     m_preview->stop();
     delete ui;
+}
+
+void LumaMixTransition::updateDuration()
+{
+    ui->durationSpinBox->setValue(m_producer.get_playtime());
+}
+
+void LumaMixTransition::on_durationSpinBox_editingFinished()
+{
+    int newDuration = ui->durationSpinBox->value();
+    int currentDuration = m_producer.get_playtime();
+    int delta = newDuration - currentDuration;
+    if (delta != 0)
+        emit resizeTransitionRequested(delta);
+    updateDuration();
 }
 
 void LumaMixTransition::onPlaying()
@@ -191,6 +207,9 @@ Mlt::Transition *LumaMixTransition::getTransition(const QString &name)
         if (service->type() == mlt_service_transition_type) {
             Mlt::Transition transition(*service);
             if (name == transition.get("mlt_service"))
+                return new Mlt::Transition(transition);
+            else if (name == "luma"
+                     && QStringLiteral("placebo.luma_mix") == transition.get("mlt_service"))
                 return new Mlt::Transition(transition);
             else if (name == "luma"
                      && QStringLiteral("movit.luma_mix") == transition.get("mlt_service"))

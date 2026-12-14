@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  * Inspiration: KDENLIVE colorpickerwidget.cpp by Till Theato (root@ttill.de)
  * Inspiration: QColorDialog.cpp
  *
@@ -35,7 +35,8 @@ ScreenSelector::ScreenSelector(QWidget *parent)
 {
     setFrameStyle(QFrame::Box | QFrame::Plain);
     setWindowOpacity(0.5);
-    setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool);
+    setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool
+                   | Qt::X11BypassWindowManagerHint);
     hide();
     setCursor(Qt::CrossCursor);
 }
@@ -58,20 +59,24 @@ void ScreenSelector::setSelectedRect(const QRect &rect)
 
 void ScreenSelector::startSelection(QPoint initialPos)
 {
-#ifdef Q_OS_LINUX
-    const auto p = MAIN.geometry().center();
-    const auto id = MAIN.window()->winId();
-    for (auto screen : QGuiApplication::screens()) {
-        if (screen->geometry().contains(p)) {
-            m_useDBus = screen->grabWindow(id, p.x(), p.y(), 1, 1).isNull();
-            if (m_useDBus) {
-                emit screenSelected(m_selectionRect);
-                return;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    if (m_selectionRect.isEmpty()) {
+        // Using as a single point selection.
+        const auto p = MAIN.geometry().center();
+        const auto id = MAIN.window()->winId();
+        for (auto screen : QGuiApplication::screens()) {
+            if (screen->geometry().contains(p)) {
+                m_useDBus = screen->grabWindow(id, p.x(), p.y(), 1, 1).isNull();
+                if (m_useDBus) {
+                    emit screenSelected(m_selectionRect);
+                    return;
+                }
+                break;
             }
-            break;
         }
     }
 #endif
+
     m_selectionInProgress = false;
     grabMouse();
     grabKeyboard();
@@ -118,9 +123,9 @@ bool ScreenSelector::onMousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton && !m_selectionInProgress) {
         m_selectionInProgress = true;
-        show();
         m_selectionRect = QRect(event->globalPosition().toPoint(), QSize(1, 1));
         lockGeometry(m_selectionRect.normalized());
+        show();
     }
     return true;
 }
@@ -188,9 +193,9 @@ bool ScreenSelector::onKeyPressEvent(QKeyEvent *event)
 
 void ScreenSelector::lockGeometry(const QRect &rect)
 {
-    setGeometry(rect);
     setMinimumSize(rect.size());
     setMaximumSize(rect.size());
+    setGeometry(rect);
 }
 
 void ScreenSelector::release()

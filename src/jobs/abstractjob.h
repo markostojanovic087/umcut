@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -54,6 +54,16 @@ public:
     bool paused() const;
     void setTarget(const QString &target) { m_target = target; }
     QString target() { return m_target; }
+    bool hasPostJobAction() const { return !m_postJobAction.isNull(); }
+    QString id() const { return m_id; }
+    int progress() const { return m_progress; }
+    QString status() const;
+    QString failureMessage() const { return m_failureMessage; }
+    qint64 elapsedMs() const
+    {
+        return m_completed ? m_elapsedMs : m_totalTime.isValid() ? m_totalTime.elapsed() : 0;
+    }
+    void cancel();
 
 public slots:
     void start(const QString &program, const QStringList &arguments);
@@ -67,6 +77,7 @@ signals:
     void finished(AbstractJob *job, bool isSuccess, QString failureTime = QString());
 
 protected:
+    void setKilled(bool = true);
     QList<QAction *> m_standardActions;
     QList<QAction *> m_successActions;
     QStandardItem *m_item;
@@ -93,6 +104,12 @@ private:
     QAction *m_actionResume;
     bool m_isPaused;
     QString m_target;
+    QString m_id;
+    int m_progress = 0;
+    bool m_completed = false;
+    bool m_success = false;
+    QString m_failureMessage;
+    qint64 m_elapsedMs = 0;
 };
 
 #endif // ABSTRACTJOB_H

@@ -20,12 +20,13 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("GPS Graphic")
-    keywords: qsTr('gpx sticker decal gauge map graph speedometer', 'search keywords for the GPS Graphic video filter') + ' gps graphic #rgba'
+    keywords: qsTr('gpx sticker decal gauge map graph speedometer', 'search keywords for the GPS Graphic video filter') + ' gps graphic #rgba #10bit'
     mlt_service: 'gpsgraphic'
     qml: 'ui.qml'
     vui: 'vui.qml'
     icon: 'icon.webp'
     allowMultiple: true
+    help: 'https://forum.shotcut.org/t/gps-graphic-video-filter/35893/1'
 
     keyframes {
         allowAnimateIn: true

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -34,7 +34,7 @@
 
 #include <limits>
 
-#define VOLUME_KNEE (88)
+#define VOLUME_KNEE (880)
 #define SEEK_INACTIVE (-1)
 #define VOLUME_SLIDER_HEIGHT (300)
 
@@ -77,6 +77,9 @@ Player::Player(QWidget *parent)
     setObjectName("Player");
     Mlt::Controller::singleton();
     setupActions();
+
+    // Set WhatsThis help URL for the Player
+    setWhatsThis("https://forum.shotcut.org/t/source-vs-project-player/12576/1");
 
     // Create a layout.
     QVBoxLayout *vlayout = new QVBoxLayout(this);
@@ -141,15 +144,26 @@ Player::Player(QWidget *parent)
     QBoxLayout *volumeLayoutH = new QHBoxLayout;
     volumeLayoutH->setSpacing(0);
     volumeLayoutH->setContentsMargins(0, 0, 0, 0);
-    volumeLayoutH->addWidget(new AudioScale);
+    AudioScale *dbScale = new AudioScale;
+    volumeLayoutH->addWidget(dbScale);
     m_volumeSlider = new QSlider(Qt::Vertical);
     m_volumeSlider->setFocusPolicy(Qt::NoFocus);
     m_volumeSlider->setMinimumHeight(VOLUME_SLIDER_HEIGHT);
     m_volumeSlider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_volumeSlider->setSingleStep(10);
+    m_volumeSlider->setPageStep(100);
     volumeLayoutH->addWidget(m_volumeSlider);
+    const auto setVolumeFromScale = [this](double gain) {
+        const int volume = qRound(gain * VOLUME_KNEE);
+        if (volume == m_volumeSlider->value())
+            onVolumeChanged(volume);
+        else
+            m_volumeSlider->setValue(volume);
+    };
+    connect(dbScale, &AudioScale::volumeSelected, this, setVolumeFromScale);
     volumeLayoutV->addLayout(volumeLayoutH);
-    m_volumeSlider->setRange(0, 99);
-    m_volumeSlider->setValue(Settings.playerVolume());
+    m_volumeSlider->setRange(0, 990);
+    m_volumeSlider->setValue(qRound(Settings.playerVolume() * 10));
     setVolume(m_volumeSlider->value());
     m_savedVolume = MLT.volume();
     m_volumeSlider->setToolTip(tr("Adjust the audio volume"));
@@ -348,6 +362,22 @@ Player::Player(QWidget *parent)
     action->setCheckable(true);
     action->setData(95);
     m_gridActionGroup->addAction(action);
+    action = gridMenu->addAction(tr("1:1 Frame"), this, SLOT(onGridToggled()));
+    action->setCheckable(true);
+    action->setData(20001);
+    m_gridActionGroup->addAction(action);
+    action = gridMenu->addAction(tr("16:9 Frame"), this, SLOT(onGridToggled()));
+    action->setCheckable(true);
+    action->setData(20169);
+    m_gridActionGroup->addAction(action);
+    action = gridMenu->addAction(tr("4:3 Frame"), this, SLOT(onGridToggled()));
+    action->setCheckable(true);
+    action->setData(20043);
+    m_gridActionGroup->addAction(action);
+    action = gridMenu->addAction(tr("9:16 Frame"), this, SLOT(onGridToggled()));
+    action->setCheckable(true);
+    action->setData(20916);
+    m_gridActionGroup->addAction(action);
     gridMenu->addSeparator();
     action = gridMenu->addAction(tr("Snapping"));
     action->setCheckable(true);
@@ -419,6 +449,7 @@ Player::Player(QWidget *parent)
     connect(MLT.videoWidget(),
             SIGNAL(offsetChanged(const QPoint &)),
             SLOT(onOffsetChanged(const QPoint &)));
+    connect(MLT.videoWidget(), SIGNAL(stepZoom(float, float)), SLOT(stepZoom(float, float)));
 
     connect(&Settings, &ShotcutSettings::timeFormatChanged, this, [&]() {
         updateSelection();
@@ -899,6 +930,8 @@ void Player::reset()
 
 void Player::onProducerOpened(bool play)
 {
+    if (!MLT.producer() || !MLT.producer()->is_valid())
+        return;
     m_projectWidget->hide();
     m_videoWidget->show();
     m_duration = MLT.producer()->get_length();
@@ -947,13 +980,10 @@ void Player::onProducerOpened(bool play)
     if (play || (MLT.isClip() && !MLT.isClosedClip())) {
         if (m_pauseAfterOpen) {
             m_pauseAfterOpen = false;
-            QTimer::singleShot(500, this, [=]() {
-                if (MLT.producer())
-                    pause(MLT.producer()->position());
-            });
             if (MLT.isClip()) {
                 pause();
             } else {
+                pause(0);
                 MLT.producer()->seek(0);
             }
         } else {
@@ -1003,6 +1033,7 @@ void Player::onFrameDisplayed(const SharedFrame &frame)
     }
     if (position <= m_duration) {
         m_position = position;
+        m_requestedPosition = position;
         m_positionSpinner->blockSignals(true);
         m_positionSpinner->setValue(position);
         m_positionSpinner->blockSignals(false);
@@ -1138,36 +1169,46 @@ void Player::onStatusFinished()
 
 void Player::onOffsetChanged(const QPoint &offset)
 {
-    if (!offset.isNull() && m_horizontalScroll->isVisible()) {
-        m_horizontalScroll->setValue(offset.x());
-        m_verticalScroll->setValue(offset.y());
+    if (!offset.isNull() && (m_horizontalScroll->isVisible() || m_verticalScroll->isVisible())) {
+        if (m_horizontalScroll->isVisible())
+            m_horizontalScroll->setValue(offset.x());
+        if (m_verticalScroll->isVisible())
+            m_verticalScroll->setValue(offset.y());
     }
 }
 
 void Player::adjustScrollBars(float horizontal, float vertical)
 {
-    if (MLT.profile().width() * m_zoomToggleFactor > m_videoWidget->width()) {
-        m_horizontalScroll->setPageStep(m_videoWidget->width());
-        m_horizontalScroll->setMaximum(MLT.profile().width() * m_zoomToggleFactor
+    // Use display dimensions that account for non-square pixels (anamorphic profiles).
+    // The display width at zoom=1 is profile.height * dar; display height is profile.height.
+    // For square-pixel profiles this equals profile.width and profile.height respectively.
+    double displayW = MLT.profile().height() * MLT.profile().dar();
+    double displayH = MLT.profile().height();
+    int widgetW = m_videoWidget->width();
+    int widgetH = m_videoWidget->height();
+
+    if (displayW * m_zoomToggleFactor > widgetW) {
+        m_horizontalScroll->setPageStep(widgetW);
+        m_horizontalScroll->setMaximum(qRound(displayW * m_zoomToggleFactor)
                                        - m_horizontalScroll->pageStep());
         m_horizontalScroll->setValue(qRound(horizontal * m_horizontalScroll->maximum()));
         emit m_horizontalScroll->valueChanged(m_horizontalScroll->value());
         m_horizontalScroll->show();
     } else {
-        int max = MLT.profile().width() * m_zoomToggleFactor - m_videoWidget->width();
+        int max = qRound(displayW * m_zoomToggleFactor) - widgetW;
         emit m_horizontalScroll->valueChanged(qRound(0.5 * max));
         m_horizontalScroll->hide();
     }
 
-    if (MLT.profile().height() * m_zoomToggleFactor > m_videoWidget->height()) {
-        m_verticalScroll->setPageStep(m_videoWidget->height());
-        m_verticalScroll->setMaximum(MLT.profile().height() * m_zoomToggleFactor
+    if (displayH * m_zoomToggleFactor > widgetH) {
+        m_verticalScroll->setPageStep(widgetH);
+        m_verticalScroll->setMaximum(qRound(displayH * m_zoomToggleFactor)
                                      - m_verticalScroll->pageStep());
         m_verticalScroll->setValue(qRound(vertical * m_verticalScroll->maximum()));
         emit m_verticalScroll->valueChanged(m_verticalScroll->value());
         m_verticalScroll->show();
     } else {
-        int max = MLT.profile().height() * m_zoomToggleFactor - m_videoWidget->height();
+        int max = qRound(displayH * m_zoomToggleFactor) - widgetH;
         emit m_verticalScroll->valueChanged(qRound(0.5 * max));
         m_verticalScroll->hide();
     }
@@ -1361,7 +1402,7 @@ void Player::onVolumeChanged(int volume)
 {
     const double gain = setVolume(volume);
     emit showStatusMessage(QStringLiteral("%L1 dB").arg(IEC_dB(gain)));
-    Settings.setPlayerVolume(volume);
+    Settings.setPlayerVolume(volume / 10.0);
     Settings.setPlayerMuted(false);
     m_muteButton->setChecked(false);
     m_volumeButton->setIcon(
@@ -1440,6 +1481,34 @@ void Player::setZoom(float factor, const QIcon &icon)
         m_zoomButton->setIcon(icon);
         m_zoomButton->setChecked(true);
     }
+}
+
+void Player::stepZoom(float step, float fit)
+{
+    if (m_zoomToggleFactor == 0.0) {
+        // Use suggested fit value
+        m_zoomToggleFactor = fit;
+    }
+    m_zoomToggleFactor += step;
+    if (m_zoomToggleFactor < 0.05) {
+        m_zoomToggleFactor = 0.05;
+    } else if (m_zoomToggleFactor > 10.0) {
+        m_zoomToggleFactor = 10.0;
+    }
+    // Find a suitable icon
+    QIcon icon;
+    foreach (QAction *a, m_zoomMenu->actions()) {
+        float actionFactor = a->data().toFloat();
+        if (actionFactor == 0.0) {
+            continue;
+        }
+        if (m_zoomToggleFactor == actionFactor || m_zoomToggleFactor < 1.0 && actionFactor < 1.0
+            || m_zoomToggleFactor > 1.0 && actionFactor > 1.0) {
+            icon = a->icon();
+            break;
+        }
+    }
+    setZoom(m_zoomToggleFactor, icon);
 }
 
 void Player::onZoomTriggered()

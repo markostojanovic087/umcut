@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,6 +20,7 @@
 
 #include "Logger.h"
 #include "actions.h"
+#include "api/apidocs.h"
 #include "autosavefile.h"
 #include "commands/playlistcommands.h"
 #include "controllers/filtercontroller.h"
@@ -35,10 +36,13 @@
 #include "dialogs/systemsyncdialog.h"
 #include "dialogs/textviewerdialog.h"
 #include "dialogs/unlinkedfilesdialog.h"
+#include "docks/coproducerdock.h"
+#include "docks/elementsdock.h"
 #include "docks/encodedock.h"
 #include "docks/filesdock.h"
 #include "docks/filtersdock.h"
 #include "docks/findanalysisfilterparser.h"
+#include "docks/historyundoview.h"
 #include "docks/jobsdock.h"
 #include "docks/keyframesdock.h"
 #include "docks/markersdock.h"
@@ -47,7 +51,12 @@
 #include "docks/recentdock.h"
 #include "docks/subtitlesdock.h"
 #include "docks/timelinedock.h"
+#include "gpuinfo.h"
+#include "hdrpreviewwindow.h"
 #include "jobqueue.h"
+#include "jobs/screencapturejob.h"
+#include "mcp/mcpserver.h"
+#include "metalpreview.h"
 #include "models/audiolevelstask.h"
 #include "models/keyframesmodel.h"
 #include "models/motiontrackermodel.h"
@@ -57,10 +66,12 @@
 #include "qmltypes/qmlapplication.h"
 #include "qmltypes/qmlprofile.h"
 #include "qmltypes/qmlutilities.h"
+#include "screencapture/screencapture.h"
 #include "settings.h"
 #include "shotcut_mlt_properties.h"
 #include "util.h"
 #include "videowidget.h"
+#include "vulkanpreview.h"
 #include "widgets/alsawidget.h"
 #include "widgets/avformatproducerwidget.h"
 #include "widgets/avfoundationproducerwidget.h"
@@ -71,6 +82,7 @@
 #include "widgets/decklinkproducerwidget.h"
 #include "widgets/directshowvideowidget.h"
 #include "widgets/glaxnimateproducerwidget.h"
+#include "widgets/htmlgeneratorwidget.h"
 #include "widgets/imageproducerwidget.h"
 #include "widgets/isingwidget.h"
 #include "widgets/lissajouswidget.h"
@@ -85,21 +97,27 @@
 #include "widgets/toneproducerwidget.h"
 #include "widgets/trackpropertieswidget.h"
 #include "widgets/video4linuxwidget.h"
-#if defined(Q_OS_WIN) && (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+#ifdef Q_OS_WIN
 #include "windowstools.h"
 #endif
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDirIterator>
+#include <QFileDialog>
+#include <QHelpEvent>
 #include <QImageReader>
 #include <QJSEngine>
 #include <QJsonDocument>
 #include <QMutexLocker>
+#include <QProcess>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QStandardPaths>
 #include <QThreadPool>
+#include <QTimer>
 #include <QVersionNumber>
+#include <QWhatsThis>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtNetwork>
 #include <QtWidgets>
@@ -122,16 +140,29 @@ static bool eventDebugCallback(void **data)
     return false;
 }
 
-static const int AUTOSAVE_TIMEOUT_MS = 60000;
-static const char *kReservedLayoutPrefix = "__%1";
-static const char *kLayoutSwitcherName("layoutSwitcherGrid");
+static constexpr int AUTOSAVE_TIMEOUT_MS = 60000;
+// Bump kDockLayoutVersion whenever a new dock is added to setupAndConnectDocks().
+// This triggers a one-time re-tabification for users upgrading from an older saved state.
+static constexpr int kDockLayoutVersion = 1;
+static constexpr char kReservedLayoutPrefix[] = "__%1";
+static constexpr char kLayoutSwitcherName[] = "layoutSwitcherGrid";
 static QRegularExpression kBackupFileRegex("^(.+) "
                                            "([0-9]{4})-(1[0-2]|0[1-9])-(3[01]|0[1-9]|[12][0-9])T(2["
                                            "0-3]|[01][0-9])-([0-5][0-9])-([0-5][0-9]).mlt$");
 
+static QNetworkRequest versionCheckRequest()
+{
+    QNetworkRequest request{QUrl(QStringLiteral("https://check.shotcut.org/version.json"))};
+    // Keep an HTTPS response from being followed onto cleartext HTTP.
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    return request;
+}
+
 MainWindow::MainWindow()
     : QMainWindow(0)
     , ui(new Ui::MainWindow)
+    , m_encodeDock(nullptr)
     , m_isKKeyPressed(false)
     , m_keyerGroup(0)
     , m_previewScaleGroup(0)
@@ -156,6 +187,11 @@ MainWindow::MainWindow()
     }
 #endif
 
+    QThreadPool::globalInstance()->setMaxThreadCount(
+        qMin(4, QThreadPool::globalInstance()->maxThreadCount()));
+    QThreadPool::globalInstance()->setThreadPriority(QThread::LowPriority);
+    QImageReader::setAllocationLimit(1024);
+
     connectFocusSignals();
 
     registerDebugCallback();
@@ -170,13 +206,20 @@ MainWindow::MainWindow()
 
     // Create the UI.
     ui->setupUi(this);
+    m_mcpServer = new Shotcut::Mcp::McpServer(this);
+    if (m_mcpServer->listen()) {
+        LOG_INFO() << "MCP endpoint listening at http://127.0.0.1:" << m_mcpServer->boundPort()
+                   << "/mcp";
+    } else {
+        LOG_WARNING() << "MCP server failed to start; Coproducer MCP tools will be unavailable.";
+    }
     setDockNestingEnabled(true);
     const auto highlight = palette().highlight().color();
     setStyleSheet(QString("QMainWindow::separator {"
-                          "  width: 10px;"
+                          "  width: 5px;"
                           "}"
                           "QMainWindow::separator:hover {"
-                          "  background-color: rgba(%1, %2, %3, 51);"
+                          "  background-color: rgba(%1, %2, %3, 127);"
                           "}")
                       .arg(highlight.red())
                       .arg(highlight.green())
@@ -195,11 +238,12 @@ MainWindow::MainWindow()
     setupAndConnectPlayerWidget();
 
     setupSettingsMenu();
-    setupOpenOtherMenu();
     readPlayerSettings();
     configureVideoWidget();
 
-    setupLayoutSwitcher();
+    // Restore custom colors from settings
+    Settings.restoreCustomColors();
+
     centerLayoutInRemainingToolbarSpace();
 
 #ifndef SHOTCUT_NOUPGRADE
@@ -208,15 +252,13 @@ MainWindow::MainWindow()
         delete ui->actionUpgrade;
 
     setupAndConnectDocks();
-
+    setupOpenOtherMenu();
     setupMenuFile();
     setupMenuView();
-
     connectVideoWidgetSignals();
-
     readWindowSettings();
-
     setupActions();
+    setupLayoutSwitcher();
 
     setFocus();
     setCurrentFile("");
@@ -229,19 +271,19 @@ MainWindow::MainWindow()
     onClipboardChanged();
     connect(QGuiApplication::clipboard(), SIGNAL(dataChanged()), this, SLOT(onClipboardChanged()));
 
-    QThreadPool::globalInstance()->setMaxThreadCount(
-        qMin(4, QThreadPool::globalInstance()->maxThreadCount()));
-    QThreadPool::globalInstance()->setThreadPriority(QThread::LowPriority);
-    QImageReader::setAllocationLimit(1024);
-
     ProxyManager::removePending();
+
+    for (auto &child : findChildren<QWidget *>()) {
+        if (child->whatsThis().isEmpty() && !child->toolTip().isEmpty())
+            child->setWhatsThis(child->toolTip());
+    }
 
     LOG_DEBUG() << "end";
 }
 
 void MainWindow::connectFocusSignals()
 {
-    if (!qgetenv("OBSERVE_FOCUS").isEmpty()) {
+    if (!qEnvironmentVariableIsEmpty("OBSERVE_FOCUS")) {
         connect(qApp, &QApplication::focusChanged, this, &MainWindow::onFocusChanged);
         connect(qApp, &QGuiApplication::focusObjectChanged, this, &MainWindow::onFocusObjectChanged);
         connect(qApp, &QGuiApplication::focusWindowChanged, this, &MainWindow::onFocusWindowChanged);
@@ -250,7 +292,7 @@ void MainWindow::connectFocusSignals()
 
 void MainWindow::registerDebugCallback()
 {
-    if (!qgetenv("EVENT_DEBUG").isEmpty())
+    if (!qEnvironmentVariableIsEmpty("EVENT_DEBUG"))
         QInternal::registerCallback(QInternal::EventNotifyCallback, eventDebugCallback);
 }
 
@@ -258,6 +300,7 @@ void MainWindow::connectUISignals()
 {
     connect(ui->actionOpen, SIGNAL(triggered()), this, SLOT(openVideo()));
     connect(ui->actionAbout_Qt, SIGNAL(triggered()), qApp, SLOT(aboutQt()));
+    connect(ui->actionWhatsThis, SIGNAL(triggered()), this, SLOT(on_actionWhatsThis_triggered()));
     connect(this, &MainWindow::producerOpened, this, &MainWindow::onProducerOpened);
     connect(ui->mainToolBar,
             SIGNAL(visibilityChanged(bool)),
@@ -278,27 +321,30 @@ void MainWindow::setupAndConnectUndoStack()
         QIcon::fromTheme("edit-undo", QIcon(":/icons/oxygen/32x32/actions/edit-undo.png")));
     redoAction->setIcon(
         QIcon::fromTheme("edit-redo", QIcon(":/icons/oxygen/32x32/actions/edit-redo.png")));
+    undoAction->setIconText(tr("Undo"));
+    redoAction->setIconText(tr("Redo"));
     undoAction->setShortcut(QString::fromLatin1("Ctrl+Z"));
 #ifdef Q_OS_WIN
     redoAction->setShortcut(QString::fromLatin1("Ctrl+Y"));
 #else
     redoAction->setShortcut(QString::fromLatin1("Ctrl+Shift+Z"));
 #endif
+    undoAction->setWhatsThis(
+        QString::fromLatin1("https://forum.shotcut.org/t/undo-and-redo/12979/1"));
+    redoAction->setWhatsThis(
+        QString::fromLatin1("https://forum.shotcut.org/t/undo-and-redo/12979/1"));
     ui->menuEdit->addAction(undoAction);
     ui->menuEdit->addAction(redoAction);
     ui->menuEdit->addSeparator();
-    ui->actionUndo->setIcon(undoAction->icon());
-    ui->actionRedo->setIcon(redoAction->icon());
-    ui->actionUndo->setToolTip(undoAction->toolTip());
-    ui->actionRedo->setToolTip(redoAction->toolTip());
-    connect(m_undoStack, SIGNAL(canUndoChanged(bool)), ui->actionUndo, SLOT(setEnabled(bool)));
-    connect(m_undoStack, SIGNAL(canRedoChanged(bool)), ui->actionRedo, SLOT(setEnabled(bool)));
+    ui->mainToolBar->insertAction(ui->undoEndSeparator, undoAction);
+    ui->mainToolBar->insertAction(ui->undoEndSeparator, redoAction);
 }
 
 void MainWindow::setupAndConnectPlayerWidget()
 {
     m_player = new Player;
     MLT.videoWidget()->installEventFilter(this);
+    qApp->installEventFilter(this); // Install global event filter for WhatsThis events
     ui->centralWidget->layout()->addWidget(m_player);
     connect(this, &MainWindow::producerOpened, m_player, &Player::onProducerOpened);
     connect(m_player, SIGNAL(showStatusMessage(QString)), this, SLOT(showStatusMessage(QString)));
@@ -367,9 +413,12 @@ void MainWindow::setupLayoutSwitcher()
         break;
     case LayoutMode::Color:
         ui->actionLayoutColor->setChecked(true);
+        filterController()->metadataModel()->setFilter(MetadataModel::VideoFilter);
+        filterController()->metadataModel()->setSearch("#color");
         break;
     case LayoutMode::Audio:
         ui->actionLayoutAudio->setChecked(true);
+        filterController()->metadataModel()->setFilter(MetadataModel::AudioFilter);
         break;
     case LayoutMode::PlayerOnly:
         ui->actionLayoutPlayer->setChecked(true);
@@ -405,7 +454,6 @@ void MainWindow::setupAndConnectDocks()
     m_propertiesDock = new QDockWidget(tr("Properties"), this);
     m_propertiesDock->hide();
     m_propertiesDock->setObjectName("propertiesDock");
-    m_propertiesDock->setWindowIcon(ui->actionProperties->icon());
     m_propertiesDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
     m_propertiesDock->toggleViewAction()->setIcon(ui->actionProperties->icon());
     m_propertiesDock->setMinimumWidth(300);
@@ -459,7 +507,7 @@ void MainWindow::setupAndConnectDocks()
     connect(m_playlistDock->model(), SIGNAL(modified()), this, SLOT(onPlaylistModified()));
     connect(m_playlistDock->model(), SIGNAL(loaded()), this, SLOT(onPlaylistLoaded()));
     connect(this, SIGNAL(producerOpened()), m_playlistDock, SLOT(onProducerOpened()));
-    if (!Settings.playerGPU())
+    if (!Settings.isMovit())
         connect(m_playlistDock->model(), SIGNAL(loaded()), this, SLOT(updateThumbnails()));
     connect(m_player, &Player::inChanged, m_playlistDock, &PlaylistDock::onInChanged);
     connect(m_player, &Player::outChanged, m_playlistDock, &PlaylistDock::onOutChanged);
@@ -564,9 +612,12 @@ void MainWindow::setupAndConnectDocks()
     ui->menuTimeline->addSeparator();
     ui->menuTimeline->addAction(Actions["timelineAdjustGainAction"]);
     ui->menuTimeline->addAction(Actions["timelineAutoAddTracksAction"]);
+    ui->menuTimeline->addAction(Actions["timelineAllowTransitionsAction"]);
     ui->menuTimeline->addAction(Actions["timelineRectangleSelectAction"]);
     ui->menuTimeline->addAction(Actions["timelineShowWaveformsAction"]);
     ui->menuTimeline->addAction(Actions["timelineShowThumbnailsAction"]);
+    ui->menuTimeline->addAction(Actions["timelineRoundedCornersAction"]);
+    ui->menuTimeline->addAction(Actions["timelineSyncZoomKeyframesAction"]);
     auto submenu = ui->menuTimeline->addMenu(tr("Scrolling"));
     auto *group = new QActionGroup(this);
     submenu->addAction(Actions["timelineScrollingCenterPlayhead"]);
@@ -673,6 +724,7 @@ void MainWindow::setupAndConnectDocks()
             m_filterController->motionTrackerModel(),
             &MotionTrackerModel::removeFromService);
     connect(this, SIGNAL(audioChannelsChanged()), m_filterController, SLOT(setProducer()));
+    connect(this, SIGNAL(processingModeChanged()), m_filterController, SLOT(setProducer()));
     connect(m_timelineDock,
             &TimelineDock::trimStarted,
             m_filterController,
@@ -681,6 +733,14 @@ void MainWindow::setupAndConnectDocks()
             &TimelineDock::trimEnded,
             m_filterController,
             &FilterController::resumeUndoTracking);
+    connect(&Actions, &ShotcutActions::shortcutsChanged, this, [this](const QAction *action) {
+        static const QStringList
+            actionsNeedingReload{QStringLiteral("timelineToggleTrackLockedAction"),
+                                 QStringLiteral("timelineToggleTrackMuteAction"),
+                                 QStringLiteral("timelineToggleTrackHiddenAction")};
+        if (action && actionsNeedingReload.contains(action->objectName()))
+            m_timelineDock->model()->reload();
+    });
 
     m_markersDock = new MarkersDock(this);
     m_markersDock->hide();
@@ -724,11 +784,26 @@ void MainWindow::setupAndConnectDocks()
             &FilterController::undoOrRedo,
             m_keyframesDock,
             &KeyframesDock::reload);
+    connect(m_timelineDock->model(), &MultitrackModel::scaleFactorChanged, this, [this]() {
+        syncTimelineKeyframesZoom(m_timelineDock->model()->scaleFactor());
+    });
+    connect(m_keyframesDock, &KeyframesDock::timeScaleChanged, this, [this]() {
+        syncTimelineKeyframesZoom(m_keyframesDock->timeScale());
+    });
+    connect(&Settings, &ShotcutSettings::timelineSyncZoomKeyframesChanged, this, [this]() {
+        if (!Settings.timelineSyncZoomKeyframes())
+            return;
+        if (m_keyframesDock->isVisible() && !m_timelineDock->isVisible())
+            syncTimelineKeyframesZoom(m_keyframesDock->timeScale());
+        else
+            syncTimelineKeyframesZoom(m_timelineDock->model()->scaleFactor());
+    });
+    if (Settings.timelineSyncZoomKeyframes())
+        syncTimelineKeyframesZoom(m_timelineDock->model()->scaleFactor());
 
     m_historyDock = new QDockWidget(tr("History"), this);
     m_historyDock->hide();
     m_historyDock->setObjectName("historyDock");
-    m_historyDock->setWindowIcon(ui->actionHistory->icon());
     m_historyDock->toggleViewAction()->setIcon(ui->actionHistory->icon());
     m_historyDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_8));
     m_historyDock->setMinimumWidth(150);
@@ -738,13 +813,11 @@ void MainWindow::setupAndConnectDocks()
             this,
             SLOT(onHistoryDockTriggered(bool)));
     connect(ui->actionHistory, SIGNAL(triggered()), this, SLOT(onHistoryDockTriggered()));
-    QUndoView *undoView = new QUndoView(m_undoStack, m_historyDock);
+    QUndoView *undoView = new HistoryUndoView(m_undoStack, m_timelineDock->model(), m_historyDock);
     undoView->setObjectName("historyView");
     undoView->setAlternatingRowColors(true);
     undoView->setSpacing(2);
     m_historyDock->setWidget(undoView);
-    ui->actionUndo->setDisabled(true);
-    ui->actionRedo->setDisabled(true);
 
     m_encodeDock = new EncodeDock(this);
     m_encodeDock->hide();
@@ -824,6 +897,14 @@ void MainWindow::setupAndConnectDocks()
             SLOT(onJobsDockTriggered(bool)));
     connect(ui->actionJobs, SIGNAL(triggered()), this, SLOT(onJobsDockTriggered()));
 
+    m_elementsDock = new ElementsDock(this);
+    m_elementsDock->hide();
+    m_elementsDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_2));
+    connect(m_elementsDock->toggleViewAction(),
+            SIGNAL(triggered(bool)),
+            this,
+            SLOT(onElementsDockTriggered(bool)));
+
     m_notesDock = new NotesDock(this);
     m_notesDock->hide();
     m_notesDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_3));
@@ -867,29 +948,71 @@ void MainWindow::setupAndConnectDocks()
             &MainWindow::onCreateOrEditFilterOnOutput);
     connect(m_timelineDock->subtitlesModel(), SIGNAL(modified()), this, SLOT(onSubtitleModified()));
 
+    m_coproducerDock = new CoproducerDock(m_mcpServer->boundPort(), this);
+    m_coproducerDock->hide();
+    m_coproducerDock->toggleViewAction()->setShortcut(
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_7));
+    ui->menuView->addAction(m_coproducerDock->toggleViewAction());
+    connect(m_coproducerDock->toggleViewAction(),
+            SIGNAL(triggered(bool)),
+            this,
+            SLOT(onCoproducerDockTriggered(bool)));
+
+    auto *coproducerSearchAction = new QAction(tr("Search User Guide"), this);
+    connect(coproducerSearchAction, &QAction::triggered, this, [this]() {
+        m_coproducerDock->show();
+        m_coproducerDock->raise();
+        m_coproducerDock->setMode(1);
+    });
+    ui->menuHelp->insertAction(ui->actionAbout_Shotcut, coproducerSearchAction);
+
+    auto *coproducerChatAction = new QAction(tr("AI Chat"), this);
+    connect(coproducerChatAction, &QAction::triggered, this, [this]() {
+        m_coproducerDock->show();
+        m_coproducerDock->raise();
+        m_coproducerDock->setMode(0);
+    });
+    ui->menuHelp->insertAction(ui->actionAbout_Shotcut, coproducerChatAction);
+
+    auto *copyMcpEndpointAction = new QAction(tr("Copy MCP Endpoint"), this);
+    copyMcpEndpointAction->setEnabled(m_mcpServer->boundPort() != 0);
+    connect(copyMcpEndpointAction, &QAction::triggered, this, [this]() {
+        const QString endpoint
+            = QStringLiteral("http://127.0.0.1:%1/mcp").arg(m_mcpServer->boundPort());
+        QApplication::clipboard()->setText(endpoint);
+        showStatusMessage(tr("MCP endpoint copied to clipboard."));
+    });
+    ui->menuHelp->insertAction(ui->actionAbout_Shotcut, copyMcpEndpointAction);
+
+    // Left area
     addDockWidget(Qt::LeftDockWidgetArea, m_propertiesDock);
-    addDockWidget(Qt::RightDockWidgetArea, m_recentDock);
     addDockWidget(Qt::LeftDockWidgetArea, m_playlistDock);
-    addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
     addDockWidget(Qt::LeftDockWidgetArea, m_filtersDock);
-    addDockWidget(Qt::BottomDockWidgetArea, m_keyframesDock);
-    addDockWidget(Qt::RightDockWidgetArea, m_historyDock);
     addDockWidget(Qt::LeftDockWidgetArea, m_encodeDock);
-    addDockWidget(Qt::RightDockWidgetArea, m_jobsDock);
     addDockWidget(Qt::LeftDockWidgetArea, m_notesDock);
     addDockWidget(Qt::LeftDockWidgetArea, m_subtitlesDock);
-    addDockWidget(Qt::RightDockWidgetArea, m_filesDock);
-    splitDockWidget(m_timelineDock, m_markersDock, Qt::Horizontal);
     tabifyDockWidget(m_propertiesDock, m_playlistDock);
     tabifyDockWidget(m_playlistDock, m_filtersDock);
     tabifyDockWidget(m_filtersDock, m_encodeDock);
     tabifyDockWidget(m_encodeDock, m_notesDock);
     tabifyDockWidget(m_notesDock, m_subtitlesDock);
+    // Right area
+    addDockWidget(Qt::RightDockWidgetArea, m_recentDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_historyDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_jobsDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_filesDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_elementsDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_coproducerDock);
     splitDockWidget(m_recentDock, findChild<QDockWidget *>("AudioWaveformDock"), Qt::Vertical);
     splitDockWidget(audioMeterDock, m_recentDock, Qt::Horizontal);
     tabifyDockWidget(m_recentDock, m_filesDock);
     tabifyDockWidget(m_filesDock, m_historyDock);
     tabifyDockWidget(m_historyDock, m_jobsDock);
+    tabifyDockWidget(m_jobsDock, m_elementsDock);
+    // Bottom area
+    addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_keyframesDock);
+    splitDockWidget(m_timelineDock, m_markersDock, Qt::Horizontal);
     tabifyDockWidget(m_keyframesDock, m_timelineDock);
     m_recentDock->raise();
     resetDockCorners();
@@ -932,6 +1055,8 @@ void MainWindow::setupMenuFile()
 
 void MainWindow::setupMenuView()
 {
+    // The action is no longer "Leave Safe Mode" but instead checkable "Allow External Plugins"
+    ui->actionLeaveSafeMode->setChecked(!Settings.safeMode());
     ui->menuView->addSeparator();
     ui->menuView->addAction(ui->actionResources);
     ui->menuView->addAction(ui->actionApplicationLog);
@@ -951,16 +1076,18 @@ void MainWindow::connectVideoWidgetSignals()
             videoWidget,
             &Mlt::VideoWidget::initialize,
             Qt::DirectConnection);
-    connect(videoWidget->quickWindow(),
-            &QQuickWindow::beforeRendering,
-            videoWidget,
-            &Mlt::VideoWidget::beforeRendering,
-            Qt::DirectConnection);
-    connect(videoWidget->quickWindow(),
-            &QQuickWindow::beforeRenderPassRecording,
-            videoWidget,
-            &Mlt::VideoWidget::renderVideo,
-            Qt::DirectConnection);
+    if (Settings.playerOldVideoOutput()) {
+        connect(videoWidget->quickWindow(),
+                &QQuickWindow::beforeRendering,
+                videoWidget,
+                &Mlt::VideoWidget::beforeRendering,
+                Qt::DirectConnection);
+        connect(videoWidget->quickWindow(),
+                &QQuickWindow::beforeRenderPassRecording,
+                videoWidget,
+                &Mlt::VideoWidget::renderVideo,
+                Qt::DirectConnection);
+    }
     connect(videoWidget->quickWindow(),
             &QQuickWindow::sceneGraphInitialized,
             this,
@@ -974,10 +1101,23 @@ void MainWindow::connectVideoWidgetSignals()
             &Mlt::VideoWidget::frameDisplayed,
             m_scopeController,
             &ScopeController::newFrame);
-    connect(m_filterController,
-            &FilterController::currentFilterChanged,
-            videoWidget,
-            &Mlt::VideoWidget::setCurrentFilter);
+    connect(
+        m_filterController,
+        &FilterController::currentFilterChanged,
+        videoWidget,
+        [=]() {
+            // Query the controller's live state rather than using the signal
+            // arguments, which may be dangling by the time this queued event
+            // is processed (e.g. when a filter set applies multiple filters
+            // in rapid succession and m_currentFilter is reset before the
+            // event loop runs).
+            auto filter = m_filterController->currentFilter();
+            auto meta = filter ? m_filterController->attachedModel()->getMetadata(
+                            m_filterController->currentIndex())
+                               : nullptr;
+            videoWidget->setCurrentFilter(filter, meta);
+        },
+        Qt::QueuedConnection);
     connect(m_player, &Player::toggleVuiRequested, videoWidget, &Mlt::VideoWidget::toggleVuiDisplay);
 }
 
@@ -1033,14 +1173,126 @@ MainWindow::~MainWindow()
 void MainWindow::setupSettingsMenu()
 {
     LOG_DEBUG() << "begin";
+
+    Mlt::Filter filter(MLT.profile(), "color_transform");
+    if (!filter.is_valid()) {
+#if LIBMLT_VERSION_INT < ((7 << 16) + (34 << 8))
+        ui->actionNative10bitCpu->setVisible(false);
+#endif
+        ui->actionLinear10bitCpu->setVisible(false);
+    }
     QActionGroup *group = new QActionGroup(this);
+    ui->actionNative8bitCpu->setData(ShotcutSettings::Native8Cpu);
+    if (ui->actionNative10bitCpu->isVisible())
+        ui->actionNative10bitCpu->setData(ShotcutSettings::Native10Cpu);
+    if (ui->actionLinear10bitCpu->isVisible())
+        ui->actionLinear10bitCpu->setData(ShotcutSettings::Linear10Cpu);
+    ui->actionLinear10bitGpuCpu->setData(ShotcutSettings::Linear10GpuCpu);
+    bool offerLinearVulkan = false;
+#if defined(SHOTCUT_VULKAN_PREVIEW) || defined(SHOTCUT_METAL_VULKAN_PREVIEW)
+    {
+        std::unique_ptr<Mlt::Properties> placeboFilters(MLT.repository()->filters());
+        offerLinearVulkan = placeboFilters && placeboFilters->get_data("placebo.render");
+#ifdef SHOTCUT_METAL_VULKAN_PREVIEW
+        offerLinearVulkan = offerLinearVulkan && MetalPreview::available();
+#endif
+    }
+#endif
+    if (offerLinearVulkan) {
+        auto *linearGpuMenu = new QMenu(tr("Linear 10-bit GPU/CPU (Experimental)"), this);
+        ui->menuProcessingMode->insertMenu(ui->actionLinear10bitGpuCpu, linearGpuMenu);
+        ui->menuProcessingMode->removeAction(ui->actionLinear10bitGpuCpu);
+        ui->actionLinearVulkan->setText(tr("Vulkan (New)"));
+        ui->actionLinearVulkan->setData(ShotcutSettings::LinearVulkan);
+        ui->actionLinear10bitGpuCpu->setText(tr("OpenGL (Deprecated)"));
+        linearGpuMenu->addAction(ui->actionLinearVulkan);
+        linearGpuMenu->addAction(ui->actionLinear10bitGpuCpu);
+    } else {
+        ui->actionLinearVulkan->setVisible(false);
+        if (Settings.processingMode() == ShotcutSettings::LinearVulkan) {
+            LOG_WARNING() << "LinearVulkan is not available; leaving LinearVulkan";
+            Settings.setProcessingMode(ShotcutSettings::Native8Cpu);
+        }
+    }
+    if (ui->actionNative8bitCpu->isVisible())
+        group->addAction(ui->actionNative8bitCpu);
+    if (ui->actionNative10bitCpu->isVisible())
+        group->addAction(ui->actionNative10bitCpu);
+    if (ui->actionLinear10bitCpu->isVisible())
+        group->addAction(ui->actionLinear10bitCpu);
+    if (ui->actionLinear10bitGpuCpu->isVisible())
+        group->addAction(ui->actionLinear10bitGpuCpu);
+    if (ui->actionLinearVulkan->isVisible())
+        group->addAction(ui->actionLinearVulkan);
+    for (auto a : group->actions()) {
+        const auto mode = (ShotcutSettings::ProcessingMode) a->data().toInt();
+        if (Settings.processingMode() == mode) {
+            a->setChecked(true);
+            setProcessingMode(mode);
+            break;
+        }
+    }
+    connect(group, &QActionGroup::triggered, this, [&](QAction *action) {
+        const auto oldMode = Settings.processingMode();
+        const auto newMode = (ShotcutSettings::ProcessingMode) action->data().toInt();
+        if (oldMode == newMode)
+            return;
+        LOG_INFO() << "Processing Mode" << oldMode << "->" << newMode;
+        const bool oldGpu = oldMode == ShotcutSettings::Linear10GpuCpu
+                            || oldMode == ShotcutSettings::LinearVulkan;
+        const bool newGpu = newMode == ShotcutSettings::Linear10GpuCpu
+                            || newMode == ShotcutSettings::LinearVulkan;
+        if (oldGpu || newGpu) {
+            const auto icon = (newMode == ShotcutSettings::Linear10GpuCpu)
+                                  ? QMessageBox::Warning
+                                  : QMessageBox::Information;
+            QString text;
+            if (newMode == ShotcutSettings::Linear10GpuCpu) {
+                text = tr("GPU processing is experimental and does not work on all computers. "
+                          "Plan to do some testing after turning this on.\n\n"
+                          "Do you want to enable GPU processing and restart Shotcut?");
+            } else if (oldGpu && newGpu) {
+                text = tr("Shotcut must restart to change GPU processing.\n"
+                          "Change the processing mode and restart?");
+            } else if (newMode == ShotcutSettings::LinearVulkan) {
+                text = tr("Shotcut must restart to enable Vulkan GPU processing.\n"
+                          "Change the processing mode and restart?");
+            } else {
+                text = tr("Shotcut must restart to disable GPU processing.\n"
+                          "Disable GPU processing and restart?");
+            }
+            QMessageBox dialog(icon,
+                               qApp->applicationName(),
+                               text,
+                               QMessageBox::No | QMessageBox::Yes,
+                               this);
+            dialog.setDefaultButton(QMessageBox::Yes);
+            dialog.setEscapeButton(QMessageBox::No);
+            dialog.setWindowModality(QmlApplication::dialogModality());
+            dialog.adjustSize();
+            if (dialog.exec() == QMessageBox::Yes) {
+                Settings.setProcessingMode(newMode);
+                m_exitCode = EXIT_RESTART;
+                QApplication::closeAllWindows();
+            }
+            for (auto a : action->actionGroup()->actions()) {
+                if (oldMode == a->data().toInt()) {
+                    a->setChecked(true);
+                    break;
+                }
+            }
+        } else {
+            setProcessingMode(newMode);
+        }
+    });
+
+    group = new QActionGroup(this);
     group->addAction(ui->actionChannels1);
     group->addAction(ui->actionChannels2);
     group->addAction(ui->actionChannels4);
     group->addAction(ui->actionChannels6);
     group = new QActionGroup(this);
     group->addAction(ui->actionOneField);
-    group->addAction(ui->actionLinearBlend);
     group->addAction(ui->actionYadifTemporal);
     group->addAction(ui->actionYadifSpatial);
     group->addAction(ui->actionBwdif);
@@ -1052,7 +1304,6 @@ void MainWindow::setupSettingsMenu()
 #if defined(Q_OS_WIN)
     group->addAction(submenu->addAction("DirectSound"))->setData("directsound");
     group->addAction(submenu->addAction("WASAPI"))->setData("wasapi");
-    group->addAction(submenu->addAction("Waveform Audio"))->setData("winmm");
 #else
     group->addAction(submenu->addAction("ALSA"))->setData("alsa");
     group->addAction(submenu->addAction("ESound"))->setData("esd");
@@ -1066,7 +1317,7 @@ void MainWindow::setupSettingsMenu()
         if (data == Settings.playerAudioDriver())
             a->setChecked(true);
         if ((data == "directsound" && Settings.playerAudioChannels() > 2)
-            || (data == "winmm" && Settings.playerAudioChannels() <= 2) || (data == "pulseaudio")) {
+            || (data == "wasapi" && Settings.playerAudioChannels() <= 2) || data == "pulseaudio") {
             a->setText(a->text() + QString::fromLatin1(" (%1)").arg(tr("default")));
         }
     }
@@ -1112,7 +1363,6 @@ void MainWindow::setupSettingsMenu()
     m_previewScaleGroup->addAction(ui->actionPreview540);
     m_previewScaleGroup->addAction(ui->actionPreview720);
     m_previewScaleGroup->addAction(ui->actionPreview1080);
-    ui->menuPreviewScaling->addAction(ui->actionPreview1080);
 
     group = new QActionGroup(this);
     group->addAction(ui->actionTimeFrames);
@@ -1160,13 +1410,13 @@ void MainWindow::setupSettingsMenu()
     ui->actionExternalNone->setData(QString());
     m_externalGroup->addAction(ui->actionExternalNone);
 
-#ifdef USE_SCREENS_FOR_EXTERNAL_MONITORING
     QList<QScreen *> screens = QGuiApplication::screens();
     int n = screens.size();
     for (int i = 0; n > 1 && i < n; i++) {
         QAction *action
-            = new QAction(tr("Screen %1 (%2 x %3 @ %4 Hz)")
+            = new QAction(tr("Screen %1 %2 (%3x%4 @ %5Hz)")
                               .arg(i)
+                              .arg(screens[i]->name())
                               .arg(screens[i]->size().width() * screens[i]->devicePixelRatio())
                               .arg(screens[i]->size().height() * screens[i]->devicePixelRatio())
                               .arg(screens[i]->refreshRate()),
@@ -1175,7 +1425,23 @@ void MainWindow::setupSettingsMenu()
         action->setData(i);
         m_externalGroup->addAction(action);
     }
+
+    auto hdrAction = m_externalGroup->addAction(tr("Preview Window (HDR)"));
+    hdrAction->setCheckable(true);
+#ifdef Q_OS_MAC
+    hdrAction->setShortcut(QKeySequence(Qt::META | Qt::Key_QuoteLeft));
+#else
+    hdrAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft));
 #endif
+    Actions.add("hdrPreviewAction", hdrAction, tr("Player"));
+    connect(hdrAction, &QAction::toggled, this, &MainWindow::onHdrPreviewToggled);
+    connect(hdrAction, &QAction::triggered, this, [this, hdrAction]() {
+        if (hdrAction->isChecked() && m_hdrPreviewWindow) {
+            m_hdrPreviewWindow->show();
+            m_hdrPreviewWindow->raise();
+            m_hdrPreviewWindow->requestActivate();
+        }
+    });
 
     Mlt::Profile profile;
     Mlt::Consumer decklink(profile, "decklink:");
@@ -1190,15 +1456,8 @@ void MainWindow::setupSettingsMenu()
                 action->setData(QStringLiteral("decklink:%1").arg(i));
                 m_externalGroup->addAction(action);
 
-                if (!m_decklinkGammaGroup) {
-                    m_decklinkGammaGroup = new QActionGroup(this);
-                    action = new QAction(tr("SDR"), m_decklinkGammaGroup);
-                    action->setData(QVariant(0));
-                    action->setCheckable(true);
-                    action = new QAction(tr("HLG HDR"), m_decklinkGammaGroup);
-                    action->setData(QVariant(1));
-                    action->setCheckable(true);
-                }
+                if (!m_decklinkHdrAction)
+                    m_decklinkHdrAction = new QAction(tr("DeckLink PQ HDR Metadata..."), this);
                 if (!m_keyerGroup) {
                     m_keyerGroup = new QActionGroup(this);
                     action = new QAction(tr("Off"), m_keyerGroup);
@@ -1220,26 +1479,63 @@ void MainWindow::setupSettingsMenu()
         delete ui->menuExternal;
         ui->menuExternal = 0;
     }
-    if (m_decklinkGammaGroup) {
-        m_decklinkGammaMenu = ui->menuExternal->addMenu(tr("DeckLink Gamma"));
-        m_decklinkGammaMenu->addActions(m_decklinkGammaGroup->actions());
-        m_decklinkGammaMenu->setDisabled(true);
-        connect(m_decklinkGammaGroup,
-                &QActionGroup::triggered,
-                this,
-                &MainWindow::onDecklinkGammaTriggered);
-    }
     if (m_keyerGroup) {
         m_keyerMenu = ui->menuExternal->addMenu(tr("DeckLink Keyer"));
         m_keyerMenu->addActions(m_keyerGroup->actions());
         m_keyerMenu->setDisabled(true);
         connect(m_keyerGroup, &QActionGroup::triggered, this, &MainWindow::onKeyerTriggered);
     }
+    if (m_decklinkHdrAction) {
+        ui->menuExternal->addAction(m_decklinkHdrAction);
+        m_decklinkHdrAction->setDisabled(true);
+        connect(m_decklinkHdrAction,
+                &QAction::triggered,
+                this,
+                &MainWindow::onDecklinkHdrMetadataTriggered);
+    }
     connect(m_externalGroup,
             SIGNAL(triggered(QAction *)),
             this,
             SLOT(onExternalTriggered(QAction *)));
     connect(m_profileGroup, SIGNAL(triggered(QAction *)), this, SLOT(onProfileTriggered(QAction *)));
+    updateDecklinkActions();
+
+    // Use Old Video Output. Visibility is decided with Display Method below.
+    // LinearVulkan forces the new output. The saved choice is kept.
+    auto *oldVideoOutputAction = new QAction(tr("Use Old Video Output"), this);
+    oldVideoOutputAction->setCheckable(true);
+    oldVideoOutputAction->setChecked(Settings.playerOldVideoOutput());
+    ui->menuPlayerSettings->insertAction(ui->menuDeinterlacer->menuAction(), oldVideoOutputAction);
+    connect(oldVideoOutputAction, &QAction::triggered, this, [this, oldVideoOutputAction]() {
+        const bool checked = oldVideoOutputAction->isChecked();
+        if (checked == Settings.playerOldVideoOutput())
+            return;
+        Settings.setPlayerOldVideoOutput(checked);
+        QMessageBox dialog(QMessageBox::Information,
+                           qApp->applicationName(),
+                           tr("Shotcut must restart to change the video output.\n"
+                              "Restart now?"),
+                           QMessageBox::No | QMessageBox::Yes,
+                           this);
+        dialog.setDefaultButton(QMessageBox::Yes);
+        dialog.setEscapeButton(QMessageBox::No);
+        dialog.setWindowModality(QmlApplication::dialogModality());
+        if (dialog.exec() == QMessageBox::Yes) {
+            m_exitCode = EXIT_RESTART;
+            QApplication::closeAllWindows();
+        }
+    });
+    if (Settings.playerOldVideoOutput()) {
+        // Disable screen-based monitoring and HDR preview when using old video output.
+        for (auto *action : m_externalGroup->actions()) {
+            bool isDeckLink = action->data().toString().startsWith(QLatin1String("decklink"));
+            bool isNone = action->data().toString().isEmpty();
+            if (!isDeckLink && !isNone)
+                action->setVisible(false);
+        }
+        if (auto *hdrAction = Actions["hdrPreviewAction"])
+            hdrAction->setVisible(false);
+    }
 
     // Setup the language menu actions
     m_languagesGroup = new QActionGroup(this);
@@ -1257,6 +1553,10 @@ void MainWindow::setupSettingsMenu()
                     m_languagesGroup);
     a->setCheckable(true);
     a->setData("zh_CN");
+    a = new QAction(QLocale::languageToString(QLocale::Chinese).append(" (Simplified)"),
+                    m_languagesGroup);
+    a->setCheckable(true);
+    a->setData("zh-Hans");
     a = new QAction(QLocale::languageToString(QLocale::Chinese).append(" (Taiwan)"),
                     m_languagesGroup);
     a->setCheckable(true);
@@ -1419,15 +1719,20 @@ void MainWindow::setupSettingsMenu()
     }
 #endif
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-    // Setup the display method actions.
-    if (!Settings.playerGPU()) {
+    if (Settings.playerOldVideoOutput() || VulkanPreview::forcesVulkanSceneGraph()) {
+        // Old video output requires OpenGL. forcesVulkanSceneGraph() requires Vulkan.
+        // The display method is fixed in both cases.
+        delete ui->menuDrawingMethod;
+        ui->menuDrawingMethod = nullptr;
+    } else {
+        // Setup the display method actions.
         group = new QActionGroup(this);
         delete ui->actionDrawingAutomatic;
         delete ui->actionDrawingDirectX;
         ui->actionDrawingOpenGL->setData(Qt::AA_UseDesktopOpenGL);
         group->addAction(ui->actionDrawingOpenGL);
-        ui->actionDrawingSoftware->setData(Qt::AA_UseSoftwareOpenGL);
-        group->addAction(ui->actionDrawingSoftware);
+        ui->actionDrawingVulkan->setData(QSGRendererInterface::Vulkan);
+        group->addAction(ui->actionDrawingVulkan);
         connect(group,
                 SIGNAL(triggered(QAction *)),
                 this,
@@ -1436,22 +1741,58 @@ void MainWindow::setupSettingsMenu()
         case Qt::AA_UseDesktopOpenGL:
             ui->actionDrawingOpenGL->setChecked(true);
             break;
-        case Qt::AA_UseSoftwareOpenGL:
-            ui->actionDrawingSoftware->setChecked(true);
+        case QSGRendererInterface::Vulkan:
+            ui->actionDrawingVulkan->setChecked(true);
             break;
         default:
             ui->actionDrawingOpenGL->setChecked(true);
             break;
         }
-    } else {
-        // GPU mode only works with OpenGL.
-        delete ui->menuDrawingMethod;
-        ui->menuDrawingMethod = 0;
     }
 #else
     delete ui->menuDrawingMethod;
     ui->menuDrawingMethod = 0;
 #endif
+    // Same menu-setup pass as Display Method. LinearVulkan hides this item.
+    // Other modes show it. The menu is rebuilt on restart, so this is not live.
+    oldVideoOutputAction->setVisible(Settings.processingMode() != ShotcutSettings::LinearVulkan);
+
+    // Setup the Graphics Adapter (GPU) selection menu. This is currently only
+    // populated where index-based GPU selection is supported (Windows D3D RHI);
+    // enumerateGpuAdapters() returns empty elsewhere and the menu is hidden.
+    {
+        const QList<GpuAdapterInfo> adapters = enumerateGpuAdapters();
+        if (adapters.isEmpty()) {
+            delete ui->menuGpuAdapter;
+            ui->menuGpuAdapter = nullptr;
+        } else {
+            QActionGroup *gpuGroup = new QActionGroup(this);
+            const uint currentVendor = Settings.gpuAdapterVendorId();
+            const uint currentDevice = Settings.gpuAdapterDeviceId();
+            QAction *autoAction = ui->menuGpuAdapter->addAction(tr("Automatic"));
+            autoAction->setCheckable(true);
+            autoAction->setProperty("vendorId", 0u);
+            autoAction->setProperty("deviceId", 0u);
+            autoAction->setChecked(currentVendor == 0);
+            gpuGroup->addAction(autoAction);
+            for (const GpuAdapterInfo &gpu : adapters) {
+                QAction *action = ui->menuGpuAdapter->addAction(gpu.name);
+                action->setCheckable(true);
+                action->setProperty("vendorId", gpu.vendorId);
+                action->setProperty("deviceId", gpu.deviceId);
+                action->setChecked(currentVendor == gpu.vendorId && currentDevice == gpu.deviceId);
+                gpuGroup->addAction(action);
+                LOG_INFO() << "GPU adapter" << gpu.index << gpu.name
+                           << QString::asprintf("vendor=0x%04X device=0x%04X",
+                                                gpu.vendorId,
+                                                gpu.deviceId);
+            }
+            connect(gpuGroup,
+                    SIGNAL(triggered(QAction *)),
+                    this,
+                    SLOT(onGpuAdapterTriggered(QAction *)));
+        }
+    }
 
     // Setup the job priority actions
     group = new QActionGroup(this);
@@ -1484,6 +1825,15 @@ void MainWindow::setupSettingsMenu()
     ui->actionUseProxy->setChecked(Settings.proxyEnabled());
     ui->actionProxyUseProjectFolder->setChecked(Settings.proxyUseProjectFolder());
     ui->actionProxyUseHardware->setChecked(Settings.proxyUseHardware());
+    // Hide this always, but temporarily in case we change our mind.
+    ui->actionProxyConfigureHardware->setVisible(false);
+
+    // Initialize the preview scaling submenu
+#if LIBMLT_VERSION_INT > ((7 << 16) + (34 << 8))
+    ui->actionPreviewHardwareDecoder->setChecked(Settings.playerPreviewHardwareDecoder());
+#else
+    ui->actionPreviewHardwareDecoder->setVisible(false);
+#endif
 
     LOG_DEBUG() << "end";
 }
@@ -1509,11 +1859,19 @@ void MainWindow::setupOpenOtherMenu()
         }
     }
     if (mltProducers->get_data("glaxnimate")) {
-        ui->menuNew
-            ->addAction(tr("Animation") + " (Glaxnimate)", this, SLOT(onOpenOtherTriggered()))
+        ui->menuNew->addAction(tr("Drawing/Animation"), this, SLOT(onOpenOtherTriggered()))
             ->setObjectName("glaxnimate");
         otherMenu->addAction(ui->menuNew->actions().constLast());
+
+        ui->menuView->addAction(m_elementsDock->toggleViewAction());
+        ui->menuNew->addAction(tr("Elements"), this, SLOT(onElementsDockTriggered()));
+        otherMenu->addAction(ui->menuNew->actions().constLast());
     }
+#ifdef EXTERNAL_LAUNCHERS
+    ui->menuNew->addAction(tr("Image/Video from HTML"), this, SLOT(onHtmlGeneratorTriggered()))
+        ->setObjectName("html");
+#endif
+    otherMenu->addAction(ui->menuNew->actions().constLast());
     if (mltProducers->get_data("noise")) {
         ui->menuNew->addAction(tr("Noise"), this, SLOT(onOpenOtherTriggered()))
             ->setObjectName("noise");
@@ -1539,6 +1897,20 @@ void MainWindow::setupOpenOtherMenu()
             ->setObjectName("blipflash");
         otherMenu->addAction(ui->menuNew->actions().constLast());
     }
+#if defined(EXTERNAL_LAUNCHERS)
+    ui->actionScreenSnapshot->setVisible(true);
+    ui->menuNew->addAction(tr("Screen Snapshot"), this, SLOT(on_actionScreenSnapshot_triggered()))
+        ->setObjectName("screenSnapshot");
+    otherMenu->addAction(ui->menuNew->actions().constLast());
+    if (QSysInfo::productType() != QStringLiteral("windows")
+        || QSysInfo::productVersion() != QStringLiteral("10")) {
+        ui->actionScreenRecording->setVisible(true);
+        ui->menuNew
+            ->addAction(tr("Screen Recording"), this, SLOT(on_actionScreenRecording_triggered()))
+            ->setObjectName("screenRecording");
+        otherMenu->addAction(ui->menuNew->actions().constLast());
+    }
+#endif
 }
 
 QAction *MainWindow::addProfile(QActionGroup *actionGroup, const QString &desc, const QString &name)
@@ -1557,7 +1929,7 @@ QAction *MainWindow::addLayout(QActionGroup *actionGroup, const QString &name)
     return action;
 }
 
-void MainWindow::open(Mlt::Producer *producer)
+void MainWindow::open(Mlt::Producer *producer, bool play)
 {
     if (!producer->is_valid())
         showStatusMessage(tr("Failed to open "));
@@ -1573,6 +1945,8 @@ void MainWindow::open(Mlt::Producer *producer)
 
     // no else here because open() will delete the producer if open fails
     if (!MLT.setProducer(producer)) {
+        if (!play)
+            m_player->setPauseAfterOpen(true);
         emit producerOpened();
         if (MLT.isProjectProducer(producer)) {
             m_filterController->motionTrackerModel()->load();
@@ -1588,42 +1962,110 @@ void MainWindow::open(Mlt::Producer *producer)
     activateWindow();
 }
 
-bool MainWindow::isCompatibleWithGpuMode(MltXmlChecker &checker)
+bool MainWindow::isCompatibleWithProcessingMode(MltXmlChecker &checker,
+                                                QString &fileName,
+                                                bool &converted)
 {
-    if (checker.needsGPU() && !Settings.playerGPU()) {
+    bool result = true;
+    converted = false;
+    QString message;
+    if (checker.needsGPU() && !Settings.isMovit() && !Settings.isVulkan()) {
         LOG_INFO() << "file uses GPU but GPU not enabled";
-        QMessageBox
-            dialog(QMessageBox::Warning,
-                   qApp->applicationName(),
-                   tr("The file you opened uses GPU effects, but GPU effects are not enabled."),
-                   QMessageBox::Ok,
-                   this);
-        dialog.setWindowModality(QmlApplication::dialogModality());
-        dialog.setDefaultButton(QMessageBox::Ok);
-        dialog.setEscapeButton(QMessageBox::Ok);
-        dialog.exec();
-        return false;
-    } else if (checker.needsCPU() && Settings.playerGPU()) {
-        LOG_INFO() << "file uses GPU incompatible filters but GPU is enabled";
+        message = tr(
+            "The file you opened uses GPU processing, which is not enabled.\n"
+            "Do you want Shotcut to convert it for CPU? Conversion is an approximation.\n\n"
+            "If you choose Yes, Shotcut will create a copy of your project\n"
+            "with \"- Converted for CPU\" in the file name and open it.");
+    } else if (Settings.isMovit() && checker.needsVulkan()) {
+        LOG_INFO() << "file uses Vulkan but OpenGL GPU processing is enabled";
+        message = tr("The file you opened uses Vulkan processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for OpenGL?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for OpenGL\" in the file name and open it.");
+    } else if (Settings.isMovit() && checker.needsCPU()) {
+        LOG_INFO() << "file uses GPU incompatible filters but OpenGL GPU processing is enabled";
+        message = tr("The file you opened uses CPU processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for OpenGL?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for OpenGL\" in the file name and open it.");
+    } else if (Settings.isVulkan() && checker.needsMovit()) {
+        LOG_INFO() << "file uses OpenGL GPU processing but Vulkan processing is enabled";
+        message = tr("The file you opened uses OpenGL processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for Vulkan?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for Vulkan\" in the file name and open it.");
+    } else if (Settings.isVulkan() && checker.needsCPU()) {
+        LOG_INFO() << "file uses GPU incompatible filters but Vulkan processing is enabled";
+        message = tr("The file you opened uses CPU processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for Vulkan?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for Vulkan\" in the file name and open it.");
+    }
+    if (!message.isEmpty()) {
         QMessageBox dialog(QMessageBox::Question,
                            qApp->applicationName(),
-                           tr("The file you opened uses CPU effects that are incompatible with GPU "
-                              "effects, but GPU effects are enabled.\n"
-                              "Do you want to disable GPU effects and restart?"),
+                           message,
                            QMessageBox::No | QMessageBox::Yes,
                            this);
         dialog.setWindowModality(QmlApplication::dialogModality());
         dialog.setDefaultButton(QMessageBox::Yes);
         dialog.setEscapeButton(QMessageBox::No);
-        int r = dialog.exec();
-        if (r == QMessageBox::Yes) {
-            ui->actionGPU->setChecked(false);
-            m_exitCode = EXIT_RESTART;
-            QApplication::closeAllWindows();
-        }
-        return false;
+        if (dialog.exec() == QMessageBox::Yes)
+            converted = result = saveConvertedXmlFile(checker, fileName);
+        else
+            result = false;
     }
-    return true;
+    return result;
+}
+
+bool MainWindow::saveConvertedXmlFile(MltXmlChecker &checker, QString &fileName)
+{
+    QFileInfo fi(fileName);
+    const auto convertedStr = Settings.isVulkan()  ? tr("Converted for Vulkan")
+                              : Settings.isMovit() ? tr("Converted for OpenGL")
+                                                   : tr("Converted for CPU");
+    auto filename = QStringLiteral("%1/%2 - %3.%4")
+                        .arg(fi.path(), fi.completeBaseName(), convertedStr, fi.suffix());
+    auto caption = tr("Save Converted XML");
+    filename = QFileDialog::getSaveFileName(this,
+                                            caption,
+                                            filename,
+                                            tr("MLT XML (*.mlt)"),
+                                            nullptr,
+                                            Util::getFileDialogOptions());
+    if (!filename.isEmpty()) {
+        QFile converted(filename);
+        if (converted.open(QIODevice::WriteOnly) && checker.tempFile().exists()
+            && checker.tempFile().open()) {
+            LOG_INFO() << "converted MLT XML file name" << converted.fileName();
+            QByteArray xml = checker.tempFile().readAll();
+            checker.tempFile().close();
+
+            if (Settings.proxyEnabled()) {
+                auto s = QString::fromUtf8(xml);
+                if (ProxyManager::filterXML(s, QDir::fromNativeSeparators(fi.absolutePath()))) {
+                    xml = s.toUtf8();
+                }
+            }
+
+            qint64 n = converted.write(xml);
+            while (n > 0 && n < xml.size()) {
+                qint64 x = converted.write(xml.right(xml.size() - n));
+                if (x > 0)
+                    n += x;
+                else
+                    n = x;
+            }
+            converted.close();
+            if (n == xml.size()) {
+                fileName = converted.fileName();
+                return true;
+            }
+        }
+        QMessageBox::warning(this, qApp->applicationName(), tr("Converting the project failed."));
+        LOG_WARNING() << "converting failed";
+    }
+    return false;
 }
 
 bool MainWindow::saveRepairedXmlFile(MltXmlChecker &checker, QString &fileName)
@@ -1640,10 +2082,9 @@ bool MainWindow::saveRepairedXmlFile(MltXmlChecker &checker, QString &fileName)
                                             Util::getFileDialogOptions());
     if (!filename.isEmpty()) {
         QFile repaired(filename);
-        repaired.open(QIODevice::WriteOnly);
-        LOG_INFO() << "repaired MLT XML file name" << repaired.fileName();
-        if (checker.tempFile().exists()) {
-            checker.tempFile().open();
+        if (repaired.open(QIODevice::WriteOnly) && checker.tempFile().exists()
+            && checker.tempFile().open()) {
+            LOG_INFO() << "repaired MLT XML file name" << repaired.fileName();
             QByteArray xml = checker.tempFile().readAll();
             checker.tempFile().close();
 
@@ -1822,6 +2263,35 @@ void MainWindow::setAudioChannels(int channels)
     emit audioChannelsChanged();
 }
 
+void MainWindow::setProcessingMode(ShotcutSettings::ProcessingMode mode)
+{
+    LOG_DEBUG() << mode;
+    if (mode != Settings.processingMode()) {
+        Settings.setProcessingMode(mode);
+    }
+    switch (mode) {
+    case ShotcutSettings::Native8Cpu:
+    case ShotcutSettings::Linear8Cpu:
+        ui->actionNative8bitCpu->setChecked(true);
+        break;
+    case ShotcutSettings::Native10Cpu:
+        ui->actionNative10bitCpu->setChecked(true);
+        break;
+    case ShotcutSettings::Linear10Cpu:
+        ui->actionLinear10bitCpu->setChecked(true);
+        break;
+    case ShotcutSettings::Linear10GpuCpu:
+        ui->actionLinear10bitGpuCpu->setChecked(true);
+        break;
+    case ShotcutSettings::LinearVulkan:
+        ui->actionLinearVulkan->setChecked(true);
+        break;
+    }
+    MLT.videoWidget()->setProperty("processing_mode", mode);
+    MLT.setProcessingMode(mode);
+    emit processingModeChanged();
+}
+
 void MainWindow::showSaveError()
 {
     QMessageBox dialog(QMessageBox::Critical,
@@ -1855,6 +2325,8 @@ void MainWindow::setPreviewScale(int scale)
         ui->actionPreviewNone->setChecked(true);
         break;
     }
+
+    const auto changed = scale != Settings.playerPreviewScale();
     MLT.setPreviewScale(scale);
     if (!m_externalGroup->checkedAction()->data().toString().isEmpty()) {
         // DeckLink external monitor
@@ -1862,6 +2334,16 @@ void MainWindow::setPreviewScale(int scale)
     } else {
         // System monitor
         MLT.refreshConsumer();
+    }
+    if (changed) {
+        MLT.configureHardwareDecoder(true);
+        LongUiTask longTask(tr("Change Preview Scaling"));
+        QFuture<int> future = QtConcurrent::run([=]() {
+            MLT.reload(QString());
+            emit producerOpened(false);
+            return 0;
+        });
+        longTask.wait<int>(tr("Reloading"), future);
     }
 }
 
@@ -1931,9 +2413,6 @@ static void autosaveTask(MainWindow *p)
 void MainWindow::onAutosaveTimeout()
 {
     if (isWindowModified()) {
-        // Automatic backup
-        backupPeriodically();
-
         // Auto-save to recovery file
         auto result = QtConcurrent::run(autosaveTask, this);
     }
@@ -1984,6 +2463,7 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
     // returns false when MLT is unable to open the file, possibly because it has percent sign in the path
     LOG_DEBUG() << url;
     bool modified = false;
+    bool converted = false;
     MltXmlChecker checker;
     QFileInfo info(url);
 
@@ -1999,7 +2479,7 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
         }
         switch (checker.check(url)) {
         case QXmlStreamReader::NoError:
-            if (!isCompatibleWithGpuMode(checker)) {
+            if (!isCompatibleWithProcessingMode(checker, url, converted)) {
                 showStatusMessage(tr("Failed to open ").append(url));
                 return true;
             }
@@ -2028,7 +2508,7 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
         modified = checkAutoSave(url);
         if (modified) {
             if (checker.check(url) == QXmlStreamReader::NoError) {
-                if (!isCompatibleWithGpuMode(checker))
+                if (!isCompatibleWithProcessingMode(checker, url, converted))
                     return true;
             } else {
                 showStatusMessage(tr("Failed to open ").append(url));
@@ -2065,9 +2545,14 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
         Mlt::Properties *props = const_cast<Mlt::Properties *>(properties);
         if (props && props->is_valid())
             mlt_properties_inherit(MLT.producer()->get_properties(), props->get_properties());
-        m_player->setPauseAfterOpen(!play || !MLT.isClip());
+        bool isNonSequenceImage = MLT.isImageProducer(MLT.producer())
+                                  && !MLT.producer()->get_int(kShotcutSequenceProperty);
+        m_player->setPauseAfterOpen(!play || !MLT.isClip() || isNonSequenceImage);
 
         setAudioChannels(MLT.audioChannels());
+        Mlt::Filter filter(MLT.profile(), "color_transform");
+        if (filter.is_valid())
+            setProcessingMode(MLT.processingMode());
         if (url.endsWith(".mlt") || url.endsWith(".xml")) {
             if (MLT.producer()->get_int(kShotcutProjectFolder)) {
                 MLT.setProjectFolder(info.absolutePath());
@@ -2090,6 +2575,8 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
             m_recentDock->add(url);
             LOG_INFO() << url;
         }
+        if (converted)
+            saveXML(url);
     } else if (url != untitledFileName()) {
         showStatusMessage(tr("Failed to open ") + url);
         emit openFailed(url);
@@ -2272,12 +2759,15 @@ void MainWindow::readPlayerSettings()
     ui->actionScrubAudio->setChecked(Settings.playerScrubAudio());
     if (ui->actionJack)
         ui->actionJack->setChecked(Settings.playerJACK());
-    if (ui->actionGPU)
-        ui->actionGPU->setChecked(Settings.playerGPU());
 
     QString external = Settings.playerExternal();
     bool ok = false;
     external.toInt(&ok);
+    if (Settings.playerOldVideoOutput() && ok) {
+        external.clear();
+        Settings.setPlayerExternal(external);
+        ok = false;
+    }
     auto isExternalPeripheral = !external.isEmpty() && !ok;
 
     setAudioChannels(Settings.playerAudioChannels());
@@ -2290,14 +2780,15 @@ void MainWindow::readPlayerSettings()
         ui->actionPreview540->setEnabled(true);
     }
     setPreviewScale(Settings.playerPreviewScale());
+#if LIBMLT_VERSION_INT > ((7 << 16) + (34 << 8))
+    MLT.configureHardwareDecoder(Settings.playerPreviewHardwareDecoder());
+#endif
 
     QString deinterlacer = Settings.playerDeinterlacer();
     QString interpolation = Settings.playerInterpolation();
 
     if (deinterlacer == "onefield")
         ui->actionOneField->setChecked(true);
-    else if (deinterlacer == "linearblend")
-        ui->actionLinearBlend->setChecked(true);
     else if (deinterlacer == "yadif-nospatial")
         ui->actionYadifTemporal->setChecked(true);
     else if (deinterlacer == "yadif")
@@ -2315,28 +2806,9 @@ void MainWindow::readPlayerSettings()
         ui->actionHyper->setChecked(true);
 
     foreach (QAction *a, m_externalGroup->actions()) {
-#ifndef USE_SCREENS_FOR_EXTERNAL_MONITORING
-        if (isExternalPeripheral)
-#endif
-            if (a->data() == external) {
-                a->setChecked(true);
-                if (a->data().toString().startsWith("decklink")) {
-                    if (m_decklinkGammaMenu)
-                        m_decklinkGammaMenu->setEnabled(true);
-                    if (m_keyerMenu)
-                        m_keyerMenu->setEnabled(true);
-                }
-                break;
-            }
-    }
-
-    if (m_decklinkGammaGroup) {
-        auto gamma = Settings.playerDecklinkGamma();
-        for (auto a : m_decklinkGammaGroup->actions()) {
-            if (a->data() == gamma) {
-                a->setChecked(true);
-                break;
-            }
+        if (a->data() == external) {
+            a->setChecked(true);
+            break;
         }
     }
     if (m_keyerGroup) {
@@ -2347,6 +2819,13 @@ void MainWindow::readPlayerSettings()
                 break;
             }
         }
+    }
+    updateDecklinkActions();
+
+    if (Settings.playerHdrPreview() && !Settings.playerOldVideoOutput()) {
+        auto hdr = Actions["hdrPreviewAction"];
+        if (hdr)
+            hdr->setChecked(true);
     }
 
     QString profile = Settings.playerProfile();
@@ -2381,6 +2860,12 @@ void MainWindow::readWindowSettings()
     if (!Settings.windowGeometry().isEmpty()) {
         restoreState(Settings.windowState());
         restoreGeometry(Settings.windowGeometry());
+        // Re-tabify docks that were added after the user's saved layout version.
+        if (Settings.dockLayoutVersion() < kDockLayoutVersion) {
+            tabifyDockWidget(m_recentDock, m_filesDock);
+            tabifyDockWidget(m_filesDock, m_elementsDock);
+            Settings.setDockLayoutVersion(kDockLayoutVersion);
+        }
     } else {
         restoreState(kLayoutEditingDefault);
     }
@@ -2479,6 +2964,37 @@ void MainWindow::setupActions()
     Actions.add("analyzeFilters", action);
     ui->menuFile->insertAction(ui->actionShowProjectFolder, action);
 
+    action = new QAction(tr("API Documentation..."), this);
+    action->setObjectName("actionApiDocumentation");
+    connect(action, &QAction::triggered, this, [this]() {
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (cache.isEmpty()) {
+            LOG_ERROR() << "Cannot find a cache location for API documentation";
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Cannot find a location for the API documentation."));
+            return;
+        }
+        const QString directory = QDir(cache).filePath("scripting-api");
+        QString error;
+        if (!Shotcut::Api::generateDocumentation(":/docs/scripting-api.html.in", directory, error)) {
+            LOG_ERROR() << "API documentation generation failed:" << error;
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Failed to generate API documentation:\n%1").arg(error));
+            return;
+        }
+        const QString index = QDir(directory).filePath("index.html");
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(index))) {
+            LOG_ERROR() << "Failed to open API documentation:" << index;
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Failed to open API documentation:\n%1").arg(index));
+        }
+    });
+    ui->menuHelp->insertAction(ui->actionForum, action);
+    Actions.add("actionApiDocumentation", action, tr("Help"));
+
     Actions.loadFromMenu(ui->menuFile);
     Actions.loadFromMenu(ui->menuEdit);
     Actions.loadFromMenu(ui->menuView);
@@ -2495,6 +3011,7 @@ void MainWindow::setupActions()
     addAction(Actions["timelineMergeWithNextAction"]);
     addAction(Actions["timelineDetachAudioAction"]);
     addAction(Actions["timelineAlignToReferenceAction"]);
+    addAction(Actions["timelineAudioMixingAssistantAction"]);
     addAction(Actions["timelineUpdateThumbnailsAction"]);
     addAction(Actions["timelineRebuildAudioWaveformAction"]);
     addAction(Actions["keyframesTypePrevHoldAction"]);
@@ -2538,6 +3055,86 @@ void MainWindow::setupActions()
     addAction(Actions["playlistSearch"]);
 
     Actions.initializeShortcuts();
+    mirrorViewActionShortcuts();
+}
+
+void MainWindow::mirrorViewActionShortcuts()
+{
+    QHash<const QAction *, QAction *> mirroredActions;
+
+    if (auto audioMeterDock = findChild<QDockWidget *>("AudioPeakMeterDock")) {
+        mirroredActions.insert(audioMeterDock->toggleViewAction(), ui->actionAudioMeter);
+    }
+    mirroredActions.insert(m_propertiesDock->toggleViewAction(), ui->actionProperties);
+    mirroredActions.insert(m_recentDock->toggleViewAction(), ui->actionRecent);
+    mirroredActions.insert(m_notesDock->toggleViewAction(), ui->actionNotes);
+    mirroredActions.insert(m_playlistDock->toggleViewAction(), ui->actionPlaylist);
+    mirroredActions.insert(m_filesDock->toggleViewAction(), ui->actionFiles);
+    mirroredActions.insert(m_timelineDock->toggleViewAction(), ui->actionTimeline);
+    mirroredActions.insert(m_filtersDock->toggleViewAction(), ui->actionFilters);
+    mirroredActions.insert(m_markersDock->toggleViewAction(), ui->actionMarkers);
+    mirroredActions.insert(m_keyframesDock->toggleViewAction(), ui->actionKeyframes);
+    mirroredActions.insert(m_historyDock->toggleViewAction(), ui->actionHistory);
+    mirroredActions.insert(m_encodeDock->toggleViewAction(), ui->actionEncode);
+    mirroredActions.insert(m_jobsDock->toggleViewAction(), ui->actionJobs);
+    mirroredActions.insert(m_subtitlesDock->toggleViewAction(), ui->actionSubtitles);
+
+    for (auto i = mirroredActions.cbegin(); i != mirroredActions.cend(); ++i) {
+        const QAction *sourceAction = i.key();
+        QAction *targetAction = i.value();
+        if (!sourceAction || !targetAction)
+            continue;
+
+        QVariant defaultToolTip = targetAction->property(ShotcutActions::defaultToolTipProperty);
+        if (!defaultToolTip.isValid()) {
+            defaultToolTip = targetAction->toolTip();
+            targetAction->setProperty(ShotcutActions::defaultToolTipProperty, defaultToolTip);
+        }
+
+        QString toolTip = defaultToolTip.toString();
+        QString shortcut = sourceAction->shortcut().toString(QKeySequence::NativeText);
+        if (shortcut.isEmpty())
+            shortcut = sourceAction->property(ShotcutActions::hardKeyProperty).toString();
+
+        if (!shortcut.isEmpty()) {
+            if (!toolTip.isEmpty())
+                toolTip += " ";
+            toolTip += "(" + shortcut + ")";
+        }
+        targetAction->setToolTip(toolTip);
+    }
+
+    connect(&Actions,
+            &ShotcutActions::shortcutsChanged,
+            this,
+            [mirroredActions](const QAction *action) {
+                if (!action)
+                    return;
+
+                QAction *targetAction = mirroredActions.value(action, nullptr);
+                if (!targetAction)
+                    return;
+
+                QVariant defaultToolTip = targetAction->property(
+                    ShotcutActions::defaultToolTipProperty);
+                if (!defaultToolTip.isValid()) {
+                    defaultToolTip = targetAction->toolTip();
+                    targetAction->setProperty(ShotcutActions::defaultToolTipProperty,
+                                              defaultToolTip);
+                }
+
+                QString toolTip = defaultToolTip.toString();
+                QString shortcut = action->shortcut().toString(QKeySequence::NativeText);
+                if (shortcut.isEmpty())
+                    shortcut = action->property(ShotcutActions::hardKeyProperty).toString();
+
+                if (!shortcut.isEmpty()) {
+                    if (!toolTip.isEmpty())
+                        toolTip += " ";
+                    toolTip += "(" + shortcut + ")";
+                }
+                targetAction->setToolTip(toolTip);
+            });
 }
 
 void MainWindow::writeSettings()
@@ -2546,9 +3143,14 @@ void MainWindow::writeSettings()
     if (isFullScreen())
         showNormal();
 #endif
-    Settings.setPlayerGPU(ui->actionGPU->isChecked());
     Settings.setWindowGeometry(saveGeometry());
     Settings.setWindowState(saveState());
+    if (m_hdrPreviewWindow) {
+        Settings.setPlayerHdrPreviewFullScreen(m_hdrPreviewWindow->windowStates()
+                                               & Qt::WindowFullScreen);
+        if (!(m_hdrPreviewWindow->windowStates() & Qt::WindowFullScreen))
+            Settings.setPlayerHdrPreviewGeometry(m_hdrPreviewWindow->geometry());
+    }
     Settings.sync();
 }
 
@@ -2568,6 +3170,9 @@ void MainWindow::configureVideoWidget()
         MLT.videoWidget()->setProperty("progressive", MLT.profile().progressive());
         ui->actionProgressive->setEnabled(false);
     }
+    MLT.videoWidget()->setProperty("hdr_preview",
+                                   m_hdrPreviewWindow && m_hdrPreviewWindow->hdrTransferMode()
+                                       && m_hdrPreviewWindow->isHdrAvailable());
     if (ui->actionChannels1->isChecked())
         setAudioChannels(1);
     else if (ui->actionChannels2->isChecked())
@@ -2578,8 +3183,6 @@ void MainWindow::configureVideoWidget()
         setAudioChannels(6);
     if (ui->actionOneField->isChecked())
         MLT.videoWidget()->setProperty("deinterlacer", "onefield");
-    else if (ui->actionLinearBlend->isChecked())
-        MLT.videoWidget()->setProperty("deinterlacer", "linearblend");
     else if (ui->actionYadifTemporal->isChecked())
         MLT.videoWidget()->setProperty("deinterlacer", "yadif-nospatial");
     else if (ui->actionYadifSpatial->isChecked())
@@ -2594,20 +3197,29 @@ void MainWindow::configureVideoWidget()
         MLT.videoWidget()->setProperty("rescale", "bicubic");
     else
         MLT.videoWidget()->setProperty("rescale", "hyper");
-    if (m_decklinkGammaGroup && m_decklinkGammaGroup->isEnabled())
-        MLT.videoWidget()->setProperty("decklinkGamma",
-                                       m_decklinkGammaGroup->checkedAction()->data());
     if (m_keyerGroup)
         MLT.videoWidget()->setProperty("keyer", m_keyerGroup->checkedAction()->data());
+    MLT.videoWidget()->setProperty("decklinkHdrMaxCll", Settings.playerDecklinkHdrMaxCll());
+    MLT.videoWidget()->setProperty("decklinkHdrMaxFall", Settings.playerDecklinkHdrMaxFall());
+    MLT.videoWidget()->setProperty("decklinkHdrMasterPreset",
+                                   Settings.playerDecklinkHdrMasterPreset());
+    MLT.videoWidget()->setProperty("decklinkHdrMaxLuminance",
+                                   Settings.playerDecklinkHdrMaxLuminance());
+    MLT.videoWidget()->setProperty("decklinkHdrMinLuminance",
+                                   Settings.playerDecklinkHdrMinLuminance());
+    updateDecklinkActions();
     LOG_DEBUG() << "end";
 }
 
 void MainWindow::setCurrentFile(const QString &filename)
 {
-    if (filename == untitledFileName())
-        m_currentFile.clear();
-    else
-        m_currentFile = filename;
+    QString newFile = (filename == untitledFileName()) ? QString() : filename;
+    if (newFile != m_currentFile) {
+        m_lastBackupDateTime = Settings.lastBackupDateTime(newFile);
+        if (!m_lastBackupDateTime.isValid())
+            m_lastBackupDateTime = QFileInfo(newFile).lastModified();
+    }
+    m_currentFile = newFile;
     updateWindowTitle();
     ui->actionShowProjectFolder->setDisabled(m_currentFile.isEmpty());
 }
@@ -2640,7 +3252,7 @@ void MainWindow::updateWindowTitle()
 void MainWindow::on_actionAbout_Shotcut_triggered()
 {
     const auto copyright = QStringLiteral(
-        "Copyright &copy; 2011-2025 <a href=\"https://www.meltytech.com/\">Meltytech</a>, LLC");
+        "Copyright &copy; 2011-2026 <a href=\"https://www.meltytech.com/\">Meltytech</a>, LLC");
     const auto license = QStringLiteral(
         "<a href=\"https://www.gnu.org/licenses/gpl.html\">GNU General Public License v3.0</a>");
     const auto url = QStringLiteral("https://www.shotcut.org/");
@@ -2666,7 +3278,7 @@ void MainWindow::on_actionAbout_Shotcut_triggered()
             "<li><a href=\"https://opus-codec.org/\">Opus</a> audio codec</li>"
             "<li><a href=\"https://www.dyne.org/software/frei0r/\">Frei0r</a> video plugins</li>"
             "<li><a href=\"https://www.ladspa.org/\">LADSPA</a> audio plugins</li>"
-            "<li><a href=\"https://glaxnimate.mattbas.org/\">Glaxnimate</a> vector animation "
+            "<li><a href=\"https://glaxnimate.org/\">Glaxnimate</a> vector drawing &amp; animation "
             "program</li>"
             "</ul></p>"
             "<p>The source code used to build this program can be downloaded from "
@@ -2701,6 +3313,8 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
                 m_player->nextFrame();
             else
                 m_player->fastForward(false);
+        } else {
+            handled = false;
         }
         break;
     case Qt::Key_F12:
@@ -2752,34 +3366,25 @@ void MainWindow::buildVideoModeMenu(QMenu *topMenu,
                                     QAction *addAction,
                                     QAction *removeAction)
 {
-    topMenu->addAction(addProfile(group, "HD 720p 50 fps", "atsc_720p_50"));
-    topMenu->addAction(addProfile(group, "HD 720p 59.94 fps", "atsc_720p_5994"));
-    topMenu->addAction(addProfile(group, "HD 720p 60 fps", "atsc_720p_60"));
-    topMenu->addAction(addProfile(group, "HD 1080i 25 fps", "atsc_1080i_50"));
-    topMenu->addAction(addProfile(group, "HD 1080i 29.97 fps", "atsc_1080i_5994"));
-    topMenu->addAction(addProfile(group, "HD 1080p 23.98 fps", "atsc_1080p_2398"));
-    topMenu->addAction(addProfile(group, "HD 1080p 24 fps", "atsc_1080p_24"));
-    topMenu->addAction(addProfile(group, "HD 1080p 25 fps", "atsc_1080p_25"));
-    topMenu->addAction(addProfile(group, "HD 1080p 29.97 fps", "atsc_1080p_2997"));
-    topMenu->addAction(addProfile(group, "HD 1080p 30 fps", "atsc_1080p_30"));
-    topMenu->addAction(addProfile(group, "HD 1080p 50 fps", "atsc_1080p_50"));
-    topMenu->addAction(addProfile(group, "HD 1080p 59.94 fps", "atsc_1080p_5994"));
-    topMenu->addAction(addProfile(group, "HD 1080p 60 fps", "atsc_1080p_60"));
-    topMenu->addAction(addProfile(group, "SD NTSC", "dv_ntsc"));
-    topMenu->addAction(addProfile(group, "SD PAL", "dv_pal"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 23.98 fps", "uhd_2160p_2398"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 24 fps", "uhd_2160p_24"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 25 fps", "uhd_2160p_25"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 29.97 fps", "uhd_2160p_2997"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 30 fps", "uhd_2160p_30"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 50 fps", "uhd_2160p_50"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 59.94 fps", "uhd_2160p_5994"));
-    topMenu->addAction(addProfile(group, "UHD 2160p 60 fps", "uhd_2160p_60"));
-    QMenu *menu = topMenu->addMenu(tr("Non-Broadcast"));
-    menu->addAction(addProfile(group, "640x480 4:3 NTSC", "square_ntsc"));
-    menu->addAction(addProfile(group, "768x576 4:3 PAL", "square_pal"));
-    menu->addAction(addProfile(group, "854x480 16:9 NTSC", "square_ntsc_wide"));
-    menu->addAction(addProfile(group, "1024x576 16:9 PAL", "square_pal_wide"));
+    QMenu *menu = topMenu;
+    menu->addAction(addProfile(group, "HD 1080p 24 fps", "atsc_1080p_24"));
+    menu->addAction(addProfile(group, "HD 1080p 25 fps", "atsc_1080p_25"));
+    menu->addAction(addProfile(group, "HD 1080p 30 fps (29.97)", "atsc_1080p_2997"));
+    menu->addAction(addProfile(group, "HD 1080p 50 fps", "atsc_1080p_50"));
+    menu->addAction(addProfile(group, "HD 1080p 60 fps (59.94)", "atsc_1080p_5994"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 24 fps", "uhd_2160p_24"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 25 fps", "uhd_2160p_25"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 30 fps (29.97)", "uhd_2160p_2997"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 50 fps", "uhd_2160p_50"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 60 fps (59.94)", "uhd_2160p_5994"));
+    menu = topMenu->addMenu(tr("Social Media"));
+    menu->addAction(addProfile(group, tr("Square 1080p 30 fps"), "square_1080p_30"));
+    menu->addAction(addProfile(group, tr("Square 1080p 60 fps"), "square_1080p_60"));
+    menu->addAction(addProfile(group, tr("Vertical HD 30 fps"), "vertical_hd_30"));
+    menu->addAction(addProfile(group, tr("Vertical HD 60 fps"), "vertical_hd_60"));
+    menu = topMenu->addMenu(tr("Other"));
+    menu->addAction(addProfile(group, "SD 4:3 NTSC", "dv_ntsc"));
+    menu->addAction(addProfile(group, "SD 4:3 PAL", "dv_pal"));
     menu->addAction(addProfile(group, tr("DVD Widescreen NTSC"), "dv_ntsc_wide"));
     menu->addAction(addProfile(group, tr("DVD Widescreen PAL"), "dv_pal_wide"));
     menu->addAction(addProfile(group, "HD 720p 23.98 fps", "atsc_720p_2398"));
@@ -2787,15 +3392,27 @@ void MainWindow::buildVideoModeMenu(QMenu *topMenu,
     menu->addAction(addProfile(group, "HD 720p 25 fps", "atsc_720p_25"));
     menu->addAction(addProfile(group, "HD 720p 29.97 fps", "atsc_720p_2997"));
     menu->addAction(addProfile(group, "HD 720p 30 fps", "atsc_720p_30"));
+    menu->addAction(addProfile(group, "HD 720p 50 fps", "atsc_720p_50"));
+    menu->addAction(addProfile(group, "HD 720p 59.94 fps", "atsc_720p_5994"));
+    menu->addAction(addProfile(group, "HD 720p 60 fps", "atsc_720p_60"));
+    menu->addAction(addProfile(group, "HD 1080p 23.98 fps", "atsc_1080p_2398"));
+    menu->addAction(addProfile(group, "HD 1080p 30 fps", "atsc_1080p_30"));
+    menu->addAction(addProfile(group, "HD 1080p 60 fps", "atsc_1080p_60"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 23.98 fps", "uhd_2160p_2398"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 30 fps", "uhd_2160p_30"));
+    menu->addAction(addProfile(group, "4K UHD 2160p 60 fps", "uhd_2160p_60"));
+    menu = topMenu->addMenu(tr("Legacy"));
+    menu->addAction(addProfile(group, "640x480 4:3 29.97 fps", "square_ntsc"));
+    menu->addAction(addProfile(group, "768x576 4:3 25 fps", "square_pal"));
+    menu->addAction(addProfile(group, "854x480 16:9 29.97 fps", "square_ntsc_wide"));
+    menu->addAction(addProfile(group, "1024x576 16:9 25 fps", "square_pal_wide"));
+    menu->addAction(addProfile(group, "HD 1080i 25 fps", "atsc_1080i_50"));
+    menu->addAction(addProfile(group, "HD 1080i 29.97 fps", "atsc_1080i_5994"));
     menu->addAction(addProfile(group, "HD 1080i 60 fps", "atsc_1080i_60"));
     menu->addAction(addProfile(group, "HDV 1080i 25 fps", "hdv_1080_50i"));
     menu->addAction(addProfile(group, "HDV 1080i 29.97 fps", "hdv_1080_60i"));
     menu->addAction(addProfile(group, "HDV 1080p 25 fps", "hdv_1080_25p"));
     menu->addAction(addProfile(group, "HDV 1080p 29.97 fps", "hdv_1080_30p"));
-    menu->addAction(addProfile(group, tr("Square 1080p 30 fps"), "square_1080p_30"));
-    menu->addAction(addProfile(group, tr("Square 1080p 60 fps"), "square_1080p_60"));
-    menu->addAction(addProfile(group, tr("Vertical HD 30 fps"), "vertical_hd_30"));
-    menu->addAction(addProfile(group, tr("Vertical HD 60 fps"), "vertical_hd_60"));
     customMenu = topMenu->addMenu(tr("Custom"));
     customMenu->addAction(addAction);
     // Load custom profiles
@@ -2896,6 +3513,22 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event)
     } else if (event->type() == QEvent::Drop && target == MLT.videoWidget()) {
         dropEvent(static_cast<QDropEvent *>(event));
         return true;
+    } else if (event->type() == QEvent::WhatsThis) {
+        QHelpEvent *whatsThisEvent = static_cast<QHelpEvent *>(event);
+        // Search for whatsThis text in the target widget and its parents
+        QWidget *widget = static_cast<QWidget *>(target);
+        QString text = widget ? widget->whatsThis() : QString();
+        while (widget && text.isEmpty()) {
+            widget = widget->parentWidget();
+            if (widget)
+                text = widget->whatsThis();
+        }
+        if (text.startsWith("http")) {
+            Util::openUrl(text);
+            QWhatsThis::leaveWhatsThisMode();
+            return true;
+        }
+        return false;
     } else if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
         if (QEvent::KeyPress == event->type()) {
             // Let Shift+Escape be a global hook to defocus a widget (assign global player focus).
@@ -2905,6 +3538,7 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event)
                 return true;
             }
         }
+#if 0
         QQuickWidget *focusedQuickWidget = qobject_cast<QQuickWidget *>(qApp->focusWidget());
         if (focusedQuickWidget && focusedQuickWidget->quickWindow()->activeFocusItem()) {
             event->accept();
@@ -2919,6 +3553,7 @@ bool MainWindow::eventFilter(QObject *target, QEvent *event)
                 qApp->sendEvent(w, event);
             return true;
         }
+#endif
     }
     return QMainWindow::eventFilter(target, event);
 }
@@ -2971,9 +3606,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
         if (m_exitCode != EXIT_RESET) {
             writeSettings();
         }
-        if (m_exitCode == EXIT_SUCCESS) {
-            MLT.stop();
-        } else {
+        MLT.stop();
+        if (m_exitCode != EXIT_SUCCESS) {
             if (multitrack())
                 m_timelineDock->model()->close();
             if (playlist())
@@ -2984,7 +3618,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
         QThreadPool::globalInstance()->clear();
         AudioLevelsTask::closeAll();
         event->accept();
+        // _Exit() skips destructors, so stop the local model server explicitly.
+        m_coproducerDock->shutdown();
         emit aboutToShutDown();
+        // _Exit() below skips ~Controller(), where this would otherwise run.
+        Mlt::Controller::savePlaceboCache();
         if (m_exitCode == EXIT_SUCCESS) {
             QApplication::quit();
             LOG_DEBUG() << "end";
@@ -3003,6 +3641,7 @@ void MainWindow::showEvent(QShowEvent *event)
     // This is needed to prevent a crash on windows on startup when timeline
     // is visible and dock title bars are hidden.
     Q_UNUSED(event)
+    emit windowShown(); // tells the watchdog parent process that startup is not hung
     ui->actionShowTitleBars->setChecked(Settings.showTitleBars());
     on_actionShowTitleBars_triggered(Settings.showTitleBars());
     ui->actionShowToolbar->setChecked(Settings.showToolBar());
@@ -3019,25 +3658,27 @@ void MainWindow::showEvent(QShowEvent *event)
         QTimer::singleShot(0, this, SLOT(showUpgradePrompt()));
 #endif
 
-#if defined(Q_OS_WIN) && (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-    WindowsTaskbarButton::getInstance().setParentWindow(this);
+#ifdef Q_OS_WIN
+    WindowsTaskbarButton::getInstance().setParentWindow(windowHandle());
 #endif
     onAutosaveTimeout();
 
     QTimer::singleShot(400, this, [=]() {
         Database::singleton(this);
-#if defined(Q_OS_WIN) || defined(Q_OS_MAC)
         this->setProperty("windowOpacity", 1.0);
-#endif
     });
 }
 
 void MainWindow::hideEvent(QHideEvent *event)
 {
     Q_UNUSED(event)
-#if defined(Q_OS_WIN) || defined(Q_OS_MAC)
     setProperty("windowOpacity", 0.0);
-#endif
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    adjustMainToolbar();
 }
 
 void MainWindow::on_actionOpenOther_triggered()
@@ -3224,7 +3865,8 @@ void MainWindow::cropSource(const QRectF &rect)
         MLT.setPreviewScale(Settings.playerPreviewScale());
         auto xml = MLT.XML();
         emit profileChanged();
-        MLT.restart(xml);
+        MLT.reload(xml);
+        m_undoStack->clear();
     }
     emit producerOpened(false);
 }
@@ -3273,6 +3915,13 @@ void MainWindow::showInFiles(const QString &filePath)
 {
     onFilesDockTriggered();
     m_filesDock->changeDirectory(filePath);
+}
+
+void MainWindow::turnOffHardwareDecoder()
+{
+    ui->actionPreviewHardwareDecoder->setChecked(false);
+    Settings.setPlayerPreviewHardwareDecoder(false);
+    MLT.configureHardwareDecoder(false);
 }
 
 bool MainWindow::continueModified()
@@ -3407,6 +4056,25 @@ void MainWindow::onFiltersDockTriggered(bool checked)
     }
 }
 
+void MainWindow::syncTimelineKeyframesZoom(double scale)
+{
+    if (!Settings.timelineSyncZoomKeyframes() || m_syncingZoom || !m_timelineDock
+        || !m_keyframesDock)
+        return;
+    const double clamped = qBound(0.01, scale, 27.01);
+    const bool timelineDiffers = qAbs(m_timelineDock->model()->scaleFactor() - clamped) >= 1e-6;
+    const bool keyframesDiffer = qAbs(m_keyframesDock->timeScale() - clamped) >= 1e-6;
+    if (!timelineDiffers && !keyframesDiffer)
+        return;
+    // setZoomScale emits the other panel's zoom change before it returns.
+    m_syncingZoom = true;
+    if (timelineDiffers)
+        m_timelineDock->setZoomScale(clamped);
+    if (keyframesDiffer)
+        m_keyframesDock->setZoomScale(clamped);
+    m_syncingZoom = false;
+}
+
 void MainWindow::onKeyframesDockTriggered(bool checked)
 {
     if (checked) {
@@ -3439,6 +4107,22 @@ void MainWindow::onSubtitlesDockTriggered(bool checked)
     }
 }
 
+void MainWindow::onCoproducerDockTriggered(bool checked)
+{
+    if (checked) {
+        m_coproducerDock->show();
+        m_coproducerDock->raise();
+    }
+}
+
+void MainWindow::onElementsDockTriggered(bool checked)
+{
+    if (checked) {
+        m_elementsDock->show();
+        m_elementsDock->raise();
+    }
+}
+
 void MainWindow::onFilesDockTriggered(bool checked)
 {
     if (checked) {
@@ -3449,6 +4133,7 @@ void MainWindow::onFilesDockTriggered(bool checked)
 
 void MainWindow::onPlaylistCreated()
 {
+    updateWindowTitle();
     if (!playlist() || playlist()->count() == 0)
         return;
     m_player->enableTab(Player::ProjectTabIndex, true);
@@ -3495,6 +4180,8 @@ void MainWindow::onPlaylistModified()
 void MainWindow::onMultitrackCreated()
 {
     m_player->enableTab(Player::ProjectTabIndex, true);
+    QString trackTransitionService = m_timelineDock->model()->trackTransitionService();
+    m_filterController->setTrackTransitionService(trackTransitionService);
 }
 
 void MainWindow::onMultitrackClosed()
@@ -3617,24 +4304,14 @@ void MainWindow::updateThumbnails()
         m_playlistDock->model()->refreshThumbnails();
 }
 
-void MainWindow::on_actionUndo_triggered()
-{
-    m_undoStack->undo();
-}
-
-void MainWindow::on_actionRedo_triggered()
-{
-    m_undoStack->redo();
-}
-
 void MainWindow::on_actionFAQ_triggered()
 {
-    QDesktopServices::openUrl(QUrl("https://www.shotcut.org/FAQ/"));
+    Util::openUrl(QUrl("https://www.shotcut.org/FAQ/"));
 }
 
 void MainWindow::on_actionForum_triggered()
 {
-    QDesktopServices::openUrl(QUrl("https://forum.shotcut.org/"));
+    Util::openUrl(QUrl("https://forum.shotcut.org/"));
 }
 
 bool MainWindow::saveXML(const QString &filename, bool withRelativePaths)
@@ -3714,13 +4391,27 @@ void MainWindow::changeTheme(const QString &theme)
         palette.setColor(QPalette::ButtonText, palette.color(QPalette::WindowText));
         palette.setColor(QPalette::Link, palette.color(QPalette::Highlight).lighter());
         palette.setColor(QPalette::LinkVisited, palette.color(QPalette::Highlight));
-        palette.setColor(QPalette::Disabled, QPalette::Text, Qt::darkGray);
+        palette.setColor(QPalette::PlaceholderText, palette.color(QPalette::Text).darker());
+        palette.setColor(QPalette::Disabled, QPalette::Base, palette.color(QPalette::Base).darker());
+        palette.setColor(QPalette::Disabled, QPalette::Text, palette.color(QPalette::Text).darker());
         palette.setColor(QPalette::Disabled, QPalette::ButtonText, Qt::darkGray);
         palette.setColor(QPalette::Disabled, QPalette::Light, Qt::transparent);
         QApplication::setPalette(palette);
+        qApp->setStyleSheet(QStringLiteral(
+            "QTabBar::tab { background: #232323; color: #aaaaaa; padding: 4px 8px;"
+            " border: 1px solid #1a1a1a; }"
+            "QTabBar::tab:top { border-bottom: none;"
+            " border-top-left-radius: 4px; border-top-right-radius: 4px; }"
+            "QTabBar::tab:bottom { border-top: none;"
+            " border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; }"
+            "QTabBar::tab:selected { background: #323232; color: #dcdcdc; }"
+            "QTabBar::tab:top:selected { background: #404040; border-top: 2px solid #175c76; }"
+            "QTabBar::tab:bottom:selected { border-bottom: 2px solid #175c76; }"
+            "QTabBar::tab:hover:!selected { background: #2a2a2a; }"
+            "QTabBar::tab:top:!selected { margin-top: 2px; }"
+            "QTabBar::tab:bottom:!selected { margin-bottom: 2px; }"));
         QIcon::setThemeName(kThemeDark);
-        if (!::qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_CONF"))
-            ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-dark.conf");
+        ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-dark.conf");
     } else if (mytheme == "light") {
         QApplication::setStyle(kStyleFusion);
         QPalette palette;
@@ -3742,9 +4433,21 @@ void MainWindow::changeTheme(const QString &theme)
         palette.setColor(QPalette::Disabled, QPalette::ButtonText, Qt::darkGray);
         palette.setColor(QPalette::Disabled, QPalette::Light, Qt::transparent);
         QApplication::setPalette(palette);
+        qApp->setStyleSheet(QStringLiteral(
+            "QTabBar::tab { background: #c8c8c8; color: #222222; padding: 4px 8px;"
+            " border: 1px solid #c5c5c5; }"
+            "QTabBar::tab:top { border-bottom: none;"
+            " border-top-left-radius: 4px; border-top-right-radius: 4px; }"
+            "QTabBar::tab:bottom { border-top: none;"
+            " border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; }"
+            "QTabBar::tab:selected { background: #e8e8e8; color: #000000; }"
+            "QTabBar::tab:top:selected { background: #f0f0f0; border-top: 2px solid #308cc6; }"
+            "QTabBar::tab:bottom:selected { border-bottom: 2px solid #308cc6; }"
+            "QTabBar::tab:hover:!selected { background: #e0e0e0; }"
+            "QTabBar::tab:top:!selected { margin-top: 2px; }"
+            "QTabBar::tab:bottom:!selected { margin-bottom: 2px; }"));
         QIcon::setThemeName(kThemeLight);
-        if (!::qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_CONF"))
-            ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-light.conf");
+        ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-light.conf");
     } else {
         // Use a macro since this can change on some OS after setStyle(Fusion)
 #define isDark (QGuiApplication::palette().color(QPalette::Text).lightnessF() > 0.5f)
@@ -3781,12 +4484,10 @@ void MainWindow::changeTheme(const QString &theme)
         else
             QIcon::setThemeName(mytheme == kThemeSystemFusion ? kThemeLight : kIconsOxygen);
 
-        if (!::qEnvironmentVariableIsSet("QT_QUICK_CONTROLS_CONF")) {
-            if (!isDark)
-                ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-light.conf");
-            else
-                ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-dark.conf");
-        }
+        if (!isDark)
+            ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-light.conf");
+        else
+            ::qputenv("QT_QUICK_CONTROLS_CONF", ":/resources/qtquickcontrols2-dark.conf");
     }
 #endif
 
@@ -3846,8 +4547,13 @@ QWidget *MainWindow::loadProducerWidget(Mlt::Producer *producer)
     QString resource = QString::fromUtf8(producer->get("resource"));
     QString shotcutProducer(producer->get(kShotcutProducerProperty));
 
-    if (resource.startsWith("video4linux2:")
-        || QString::fromUtf8(producer->get("resource1")).startsWith("video4linux2:"))
+    if (shotcutProducer == QLatin1String("adjustment")) {
+        w = new QWidget(this);
+        scrollArea->setWidget(w);
+        m_filterController->setProducer(producer);
+        return w;
+    } else if (resource.startsWith("video4linux2:")
+               || QString::fromUtf8(producer->get("resource1")).startsWith("video4linux2:"))
         w = new Video4LinuxWidget(this);
     else if (resource.startsWith("pulse:"))
         w = new PulseAudioWidget(this);
@@ -3858,6 +4564,8 @@ QWidget *MainWindow::loadProducerWidget(Mlt::Producer *producer)
         w = new DirectShowVideoWidget(this);
     else if (resource.startsWith("avfoundation:"))
         w = new AvfoundationProducerWidget(this);
+    else if (QString::fromLatin1(producer->get(kPrivateProducerProperty)) == "htmlGenerator")
+        w = new HtmlGeneratorWidget(this);
     else if (service.startsWith("avformat") || shotcutProducer == "avformat")
         w = new AvformatProducerWidget(this);
     else if (MLT.isImageProducer(producer)) {
@@ -3888,13 +4596,29 @@ QWidget *MainWindow::loadProducerWidget(Mlt::Producer *producer)
     else if (service == "xml-clip")
         w = new MltClipProducerWidget(this);
     else if (producer->parent().get(kShotcutTransitionProperty)) {
-        w = new LumaMixTransition(producer->parent(), this);
+        auto *lumaMixTransition = new LumaMixTransition(producer->parent(), this);
+        w = lumaMixTransition;
         scrollArea->setWidget(w);
         if (-1 != w->metaObject()->indexOfSignal("modified()")) {
             connect(w, SIGNAL(modified()), SLOT(onProducerModified()));
         }
         if (-1 != w->metaObject()->indexOfSlot("onPlaying()")) {
             connect(MLT.videoWidget(), SIGNAL(playing()), w, SLOT(onPlaying()));
+        }
+        if (!m_timelineDock->selection().isEmpty()) {
+            int trackIndex = m_timelineDock->selection().first().y();
+            int clipIndex = m_timelineDock->selection().first().x();
+            connect(lumaMixTransition,
+                    &LumaMixTransition::resizeTransitionRequested,
+                    this,
+                    [=](int delta) {
+                        m_timelineDock->resizeTransition(trackIndex, clipIndex, -delta / 2);
+                        m_timelineDock->commitTrimCommand();
+                    });
+            connect(undoStack(),
+                    &QUndoStack::indexChanged,
+                    lumaMixTransition,
+                    &LumaMixTransition::updateDuration);
         }
         return w;
     } else if (mlt_service_playlist_type == producer->type()) {
@@ -3903,11 +4627,14 @@ QWidget *MainWindow::loadProducerWidget(Mlt::Producer *producer)
                                  ->data(m_timelineDock->model()->index(trackIndex),
                                         MultitrackModel::IsBottomVideoRole)
                                  .toBool();
-        if (!isBottomVideo) {
-            w = new TrackPropertiesWidget(*producer, this);
-            scrollArea->setWidget(w);
-            return w;
-        }
+        bool isTopTrack = trackIndex == 0;
+        bool showDucking = false;
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (41 << 8))
+        showDucking = !isTopTrack;
+#endif
+        w = new TrackPropertiesWidget(*producer, !isBottomVideo, showDucking, this);
+        scrollArea->setWidget(w);
+        return w;
     } else if (mlt_service_tractor_type == producer->type()) {
         w = new TimelinePropertiesWidget(*producer, this);
         scrollArea->setWidget(w);
@@ -3984,13 +4711,13 @@ void MainWindow::on_actionEnterFullScreen_triggered()
 
 void MainWindow::onGpuNotSupported()
 {
-    Settings.setPlayerGPU(false);
-    if (ui->actionGPU) {
-        ui->actionGPU->setChecked(false);
-        ui->actionGPU->setDisabled(true);
+    if (Settings.processingMode() == ShotcutSettings::Linear10GpuCpu) {
+        Settings.setProcessingMode(ShotcutSettings::Native8Cpu);
     }
+    ui->actionLinear10bitGpuCpu->setChecked(false);
+    ui->actionLinear10bitGpuCpu->setDisabled(true);
     LOG_WARNING() << "";
-    QMessageBox::critical(this, qApp->applicationName(), tr("GPU effects are not supported"));
+    QMessageBox::critical(this, qApp->applicationName(), tr("GPU processing is not supported"));
 }
 
 void MainWindow::onShuttle(float x)
@@ -4008,7 +4735,7 @@ void MainWindow::showUpgradePrompt()
 {
     if (Settings.checkUpgradeAutomatic()) {
         showStatusMessage("Checking for upgrade...");
-        m_network.get(QNetworkRequest(QUrl("https://check.shotcut.org/version.json")));
+        m_network.get(versionCheckRequest());
     } else {
         QAction *action = new QAction(tr("Click here to check for a new version of Shotcut."), 0);
         connect(action, SIGNAL(triggered(bool)), SLOT(on_actionUpgrade_triggered()));
@@ -4019,22 +4746,22 @@ void MainWindow::showUpgradePrompt()
 void MainWindow::on_actionRealtime_triggered(bool checked)
 {
     Settings.setPlayerRealtime(checked);
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         MLT.pause();
     if (MLT.consumer()) {
-        MLT.restart();
+        MLT.consumerChanged();
     }
 }
 
 void MainWindow::on_actionProgressive_triggered(bool checked)
 {
     MLT.videoWidget()->setProperty("progressive", checked);
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         MLT.pause();
     if (MLT.consumer()) {
         MLT.profile().set_progressive(checked);
         MLT.updatePreviewProfile();
-        MLT.restart();
+        MLT.consumerChanged();
     }
     Settings.setPlayerProgressive(checked);
 }
@@ -4082,11 +4809,6 @@ void MainWindow::changeDeinterlacer(bool checked, const char *method)
 void MainWindow::on_actionOneField_triggered(bool checked)
 {
     changeDeinterlacer(checked, "onefield");
-}
-
-void MainWindow::on_actionLinearBlend_triggered(bool checked)
-{
-    changeDeinterlacer(checked, "linearblend");
 }
 
 void MainWindow::on_actionYadifTemporal_triggered(bool checked)
@@ -4159,7 +4881,7 @@ void MainWindow::processMultipleFiles()
         }
         m_multipleFilesLoading = false;
     }
-    if (m_isPlaylistLoaded && Settings.playerGPU()) {
+    if (m_isPlaylistLoaded && Settings.isMovit()) {
         updateThumbnails();
         m_isPlaylistLoaded = false;
     }
@@ -4231,44 +4953,142 @@ void MainWindow::on_actionJack_triggered(bool checked)
     }
 }
 
-void MainWindow::on_actionGPU_triggered(bool checked)
+void MainWindow::onHdrPreviewToggled(bool checked)
 {
     if (checked) {
-        QMessageBox dialog(QMessageBox::Warning,
-                           qApp->applicationName(),
-                           tr("GPU effects are experimental and do not work good on all computers. "
-                              "Plan to do some testing after turning this on.\n"
-                              "At this time, a project created with GPU effects cannot be "
-                              "converted to a CPU-only project later."
-                              "\n\n"
-                              "Do you want to enable GPU effects and restart Shotcut?"),
-                           QMessageBox::No | QMessageBox::Yes,
-                           this);
-        dialog.setDefaultButton(QMessageBox::Yes);
-        dialog.setEscapeButton(QMessageBox::No);
-        dialog.setWindowModality(QmlApplication::dialogModality());
-        if (dialog.exec() == QMessageBox::Yes) {
-            m_exitCode = EXIT_RESTART;
-            QApplication::closeAllWindows();
-        } else {
-            ui->actionGPU->setChecked(false);
+        if (!m_hdrPreviewWindow) {
+            m_hdrPreviewWindow = new HdrPreviewWindow();
+            auto videoWidget = static_cast<Mlt::VideoWidget *>(&MLT);
+            connect(videoWidget,
+                    &Mlt::VideoWidget::videoFrameReady,
+                    m_hdrPreviewWindow,
+                    &HdrPreviewWindow::pushFrame);
+            connect(videoWidget,
+                    &Mlt::VideoWidget::frameDisplayed,
+                    m_hdrPreviewWindow,
+                    &HdrPreviewWindow::noteDisplayedFrame);
+            connect(videoWidget,
+                    &Mlt::VideoWidget::hdrTransferChanged,
+                    m_hdrPreviewWindow,
+                    &HdrPreviewWindow::setHdrTransfer);
+            connect(videoWidget,
+                    &Mlt::VideoWidget::hdrTransferChanged,
+                    m_hdrPreviewWindow,
+                    [this](HdrTransfer transfer) {
+                        auto *videoWidget = MLT.videoWidget();
+                        if (!videoWidget)
+                            return;
+                        const bool hdrPreview = transfer != HdrTransfer::SDR
+                                                && m_hdrPreviewWindow->isHdrAvailable();
+                        if (videoWidget->property("hdr_preview").toBool() == hdrPreview)
+                            return;
+                        videoWidget->setProperty("hdr_preview", hdrPreview);
+                        if (MLT.consumer())
+                            MLT.consumerChanged();
+                    });
+            m_hdrPreviewWindow->setHdrTransfer(hdrTransferFromTrc(MLT.colorTrc()));
+            auto *win = m_hdrPreviewWindow;
+            connect(m_player, &Player::played, win, [win](double) { win->setPlaying(true); });
+            connect(m_player, &Player::paused, win, [win](int) { win->setPlaying(false); });
+            connect(m_player, &Player::stopped, win, [win]() { win->setPlaying(false); });
+            win->setPlaying(!MLT.isPaused());
+            connect(m_hdrPreviewWindow, &HdrPreviewWindow::hdrModeRestartRequested, this, [this]() {
+                QMessageBox dialog(
+                    QMessageBox::Question,
+                    qApp->applicationName(),
+                    tr("Moving the preview window from an SDR to HDR screen requires a restart.\n"
+                       "Do you want to restart now?"),
+                    QMessageBox::No | QMessageBox::Yes,
+                    this);
+                dialog.setDefaultButton(QMessageBox::No);
+                dialog.setEscapeButton(QMessageBox::No);
+                dialog.setWindowModality(QmlApplication::dialogModality());
+                if (dialog.exec() == QMessageBox::Yes) {
+                    m_exitCode = EXIT_RESTART;
+                    QApplication::closeAllWindows();
+                }
+            });
+            connect(m_hdrPreviewWindow, &QWindow::visibleChanged, this, [this](bool visible) {
+                if (!visible && m_hdrPreviewWindow) {
+                    Settings.setPlayerHdrPreviewFullScreen(m_hdrPreviewWindow->windowStates()
+                                                           & Qt::WindowFullScreen);
+                    Settings.setPlayerHdrPreviewGeometry(m_hdrPreviewWindow->geometry());
+                    Actions["hdrPreviewAction"]->setChecked(false);
+                }
+            });
+            // If HDR content was already open when the preview window is shown,
+            // the hdrTransferChanged signal will not fire again.  hdrModeConfirmed
+            // fires on the first rendered frame (when the swap chain is ready) so
+            // we can switch the consumer to HDR output at that point if needed.
+            connect(m_hdrPreviewWindow,
+                    &HdrPreviewWindow::hdrModeConfirmed,
+                    this,
+                    [this](bool available) {
+                        auto *videoWidget = MLT.videoWidget();
+                        if (!videoWidget || !m_hdrPreviewWindow)
+                            return;
+                        // Use MLT.isHDR() (the same check reconfigure() uses) rather
+                        // than hdrTransferMode() so that the condition is authoritative
+                        // regardless of when setHdrTransfer() ran relative to this slot.
+                        const bool hdrPreview = MLT.isHDR() && available;
+                        if (hdrPreview && !videoWidget->property("hdr_preview").toBool()) {
+                            videoWidget->setProperty("hdr_preview", true);
+                            if (MLT.consumer() && MLT.consumer()->is_valid()) {
+                                MLT.consumerChanged();
+                                // If playback is paused the restarted consumer won't push
+                                // a new frame on its own; force one so the preview renders
+                                // in HDR immediately.
+                                QTimer::singleShot(100, this, []() { MLT.refreshConsumer(); });
+                            }
+                        }
+                    });
+            win->setPlaying(!MLT.isPaused());
+            if (MLT.isPaused()) {
+                // Ensure the last frame is shown in the preview when paused.
+                MLT.refreshConsumer();
+            }
+            auto savedGeometry = Settings.playerHdrPreviewGeometry();
+            if (savedGeometry.isValid()) {
+                if (Settings.playerHdrPreviewFullScreen()) {
+                    // Find the saved screen and position the window there so
+                    // Qt's initialScreen() picks the right monitor for showFullScreen().
+                    QScreen *targetScreen = nullptr;
+                    for (auto *scr : QGuiApplication::screens()) {
+                        if (scr->geometry().contains(savedGeometry.center())) {
+                            targetScreen = scr;
+                            break;
+                        }
+                    }
+                    if (targetScreen) {
+                        m_hdrPreviewWindow->setGeometry(
+                            QRect(targetScreen->geometry().topLeft(), QSize(960, 540)));
+                        m_hdrPreviewWindow->setScreen(targetScreen);
+                        QRect normalGeom(0, 0, 960, 540);
+                        normalGeom.moveCenter(targetScreen->availableGeometry().center());
+                        m_hdrPreviewWindow->setNormalGeometry(normalGeom);
+                    }
+                } else {
+                    m_hdrPreviewWindow->restoreGeometry(savedGeometry);
+                }
+            }
         }
+        m_hdrPreviewWindow->show();
+        if (Settings.playerHdrPreviewFullScreen())
+            m_hdrPreviewWindow->showFullScreen();
     } else {
-        QMessageBox dialog(QMessageBox::Information,
-                           qApp->applicationName(),
-                           tr("Shotcut must restart to disable GPU effects."
-                              "\n\n"
-                              "Disable GPU effects and restart?"),
-                           QMessageBox::No | QMessageBox::Yes,
-                           this);
-        dialog.setDefaultButton(QMessageBox::Yes);
-        dialog.setEscapeButton(QMessageBox::No);
-        dialog.setWindowModality(QmlApplication::dialogModality());
-        if (dialog.exec() == QMessageBox::Yes) {
+        if (m_hdrPreviewWindow) {
+            Settings.setPlayerHdrPreviewFullScreen(m_hdrPreviewWindow->windowStates()
+                                                   & Qt::WindowFullScreen);
+            Settings.setPlayerHdrPreviewGeometry(m_hdrPreviewWindow->geometry());
+            m_hdrPreviewWindow->deleteLater();
+            m_hdrPreviewWindow = nullptr;
+        }
+    }
+    Settings.setPlayerHdrPreview(checked);
+    if (checked && Settings.isMovit() && MLT.producer()) {
+        if (confirmRestartExternalMonitor()) {
             m_exitCode = EXIT_RESTART;
             QApplication::closeAllWindows();
-        } else {
-            ui->actionGPU->setChecked(true);
         }
     }
 }
@@ -4276,9 +5096,19 @@ void MainWindow::on_actionGPU_triggered(bool checked)
 void MainWindow::onExternalTriggered(QAction *action)
 {
     LOG_DEBUG() << action->data().toString();
+    // The HDR preview action lives in m_externalGroup so that it appears in
+    // the External menu and participates in the mutual-exclusion toggle, but
+    // it has its own toggled handler — skip the normal external-monitor path.
+    // Also skip when switching from HDR preview back to None since the HDR
+    // preview doesn't use an external MLT consumer.
+    if (action == Actions["hdrPreviewAction"]
+        || (action->data().toString().isEmpty() && Settings.playerExternal().isEmpty())) {
+        Settings.setPlayerExternal(action->data().toString());
+        return;
+    }
     bool isExternal = !action->data().toString().isEmpty();
     QString profile = Settings.playerProfile();
-    if (Settings.playerGPU() && MLT.producer() && Settings.playerExternal() != action->data()) {
+    if (Settings.isMovit() && MLT.producer() && Settings.playerExternal() != action->data()) {
         if (confirmRestartExternalMonitor()) {
             Settings.setPlayerExternal(action->data().toString());
             if (isExternal && profile.isEmpty()) {
@@ -4291,15 +5121,10 @@ void MainWindow::onExternalTriggered(QAction *action)
             for (auto a : m_externalGroup->actions()) {
                 if (a->data() == Settings.playerExternal()) {
                     a->setChecked(true);
-                    if (a->data().toString().startsWith("decklink")) {
-                        if (m_decklinkGammaMenu)
-                            m_decklinkGammaMenu->setEnabled(true);
-                        if (m_keyerMenu)
-                            m_keyerMenu->setEnabled(true);
-                    }
                     break;
                 }
             }
+            updateDecklinkActions();
         }
         return;
     }
@@ -4318,10 +5143,11 @@ void MainWindow::onExternalTriggered(QAction *action)
 
     // Automatic not permitted for SDI/HDMI
     if (isExternal && profile.isEmpty()) {
+        auto xml = MLT.XML();
         profile = "atsc_720p_50";
         Settings.setPlayerProfile(profile);
         setProfile(profile);
-        MLT.restart();
+        MLT.reload(xml);
         foreach (QAction *a, m_profileGroup->actions()) {
             if (a->data() == profile) {
                 a->setChecked(true);
@@ -4341,14 +5167,9 @@ void MainWindow::onExternalTriggered(QAction *action)
     MLT.videoWidget()->setProperty("progressive", isProgressive);
     if (MLT.consumer()) {
         MLT.consumer()->set("progressive", isProgressive);
-        MLT.restart();
+        MLT.consumerChanged();
     }
-    if (action->data().toString().startsWith("decklink")) {
-        if (m_decklinkGammaMenu)
-            m_decklinkGammaMenu->setEnabled(true);
-        if (m_keyerMenu)
-            m_keyerMenu->setEnabled(true);
-    }
+    updateDecklinkActions();
 
     // Preview scaling not permitted for SDI/HDMI
     if (isExternal) {
@@ -4361,35 +5182,102 @@ void MainWindow::onExternalTriggered(QAction *action)
     setPreviewScale(Settings.playerPreviewScale());
 }
 
-void MainWindow::onDecklinkGammaTriggered(QAction *action)
+void MainWindow::onDecklinkHdrMetadataTriggered()
 {
-    LOG_DEBUG() << action->data().toString();
-    MLT.videoWidget()->setProperty("decklinkGamma", action->data());
-    if (Settings.playerGPU() && MLT.producer()) {
-        if (confirmRestartExternalMonitor()) {
-            Settings.setPlayerDecklinkGamma(action->data().toInt());
-            m_exitCode = EXIT_RESTART;
-            QApplication::closeAllWindows();
-        } else {
-            auto gamma = Settings.playerDecklinkGamma();
-            for (auto a : m_decklinkGammaGroup->actions()) {
-                if (a->data() == gamma) {
-                    a->setChecked(true);
-                    break;
-                }
-            }
-        }
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("DeckLink HDR Metadata"));
+    dialog.setWindowModality(QmlApplication::dialogModality());
+
+    auto *form = new QFormLayout;
+    form->setLabelAlignment(Qt::AlignRight);
+
+    auto *maxCllSpin = new QSpinBox;
+    maxCllSpin->setRange(1, 65535);
+    maxCllSpin->setValue(Settings.playerDecklinkHdrMaxCll());
+    maxCllSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxCllSpin->setToolTip(
+        tr("Maximum Content Light Level (MaxCLL): the brightest single pixel in the signal"));
+    form->addRow(tr("MaxCLL"), maxCllSpin);
+
+    auto *maxFallSpin = new QSpinBox;
+    maxFallSpin->setRange(1, 65535);
+    maxFallSpin->setValue(Settings.playerDecklinkHdrMaxFall());
+    maxFallSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxFallSpin->setToolTip(
+        tr("Maximum Frame-Average Light Level (MaxFALL): the brightest average frame"));
+    form->addRow(tr("MaxFALL"), maxFallSpin);
+
+    auto *primaryCombo = new QComboBox;
+    primaryCombo->addItem(tr("BT.2020 / Rec.2020"));
+    primaryCombo->addItem(tr("Display P3 (D65)"));
+    primaryCombo->setCurrentIndex(Settings.playerDecklinkHdrMasterPreset());
+    form->addRow(tr("Color primaries"), primaryCombo);
+
+    auto *maxLumSpin = new QSpinBox;
+    maxLumSpin->setRange(1, 65535);
+    maxLumSpin->setValue(Settings.playerDecklinkHdrMaxLuminance());
+    maxLumSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxLumSpin->setToolTip(tr("Display mastering maximum luminance"));
+    form->addRow(tr("Display max luminance"), maxLumSpin);
+
+    auto *minLumSpin = new QDoubleSpinBox;
+    minLumSpin->setRange(0.0001, 6.5535);
+    minLumSpin->setDecimals(4);
+    minLumSpin->setSingleStep(0.0001);
+    minLumSpin->setValue(Settings.playerDecklinkHdrMinLuminance());
+    minLumSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    minLumSpin->setToolTip(tr("Display mastering minimum luminance"));
+    form->addRow(tr("Display min luminance"), minLumSpin);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    auto *vbox = new QVBoxLayout;
+    vbox->addLayout(form);
+    vbox->addWidget(buttons);
+    dialog.setLayout(vbox);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    const int maxCll = maxCllSpin->value();
+    const int maxFall = maxFallSpin->value();
+    const int masterPreset = primaryCombo->currentIndex();
+    const int maxLuminance = maxLumSpin->value();
+    const double minLuminance = minLumSpin->value();
+
+    if (Settings.isMovit() && MLT.producer()) {
+        if (!confirmRestartExternalMonitor())
+            return;
+        Settings.setPlayerDecklinkHdrMaxCll(maxCll);
+        Settings.setPlayerDecklinkHdrMaxFall(maxFall);
+        Settings.setPlayerDecklinkHdrMasterPreset(masterPreset);
+        Settings.setPlayerDecklinkHdrMaxLuminance(maxLuminance);
+        Settings.setPlayerDecklinkHdrMinLuminance(minLuminance);
+        m_exitCode = EXIT_RESTART;
+        QApplication::closeAllWindows();
         return;
     }
+
+    Settings.setPlayerDecklinkHdrMaxCll(maxCll);
+    Settings.setPlayerDecklinkHdrMaxFall(maxFall);
+    Settings.setPlayerDecklinkHdrMasterPreset(masterPreset);
+    Settings.setPlayerDecklinkHdrMaxLuminance(maxLuminance);
+    Settings.setPlayerDecklinkHdrMinLuminance(minLuminance);
+    MLT.videoWidget()->setProperty("decklinkHdrMaxCll", maxCll);
+    MLT.videoWidget()->setProperty("decklinkHdrMaxFall", maxFall);
+    MLT.videoWidget()->setProperty("decklinkHdrMasterPreset", masterPreset);
+    MLT.videoWidget()->setProperty("decklinkHdrMaxLuminance", maxLuminance);
+    MLT.videoWidget()->setProperty("decklinkHdrMinLuminance", minLuminance);
     MLT.consumerChanged();
-    Settings.setPlayerDecklinkGamma(action->data().toInt());
 }
 
 void MainWindow::onKeyerTriggered(QAction *action)
 {
     LOG_DEBUG() << action->data().toString();
     MLT.videoWidget()->setProperty("keyer", action->data());
-    if (Settings.playerGPU() && MLT.producer()) {
+    if (Settings.isMovit() && MLT.producer()) {
         if (confirmRestartExternalMonitor()) {
             Settings.setPlayerKeyerMode(action->data().toInt());
             m_exitCode = EXIT_RESTART;
@@ -4430,7 +5318,9 @@ void MainWindow::onProfileTriggered(QAction *action)
         // Save the XML to get correct in/out points before profile is changed.
         QString xml = MLT.XML(producer);
         setProfile(action->data().toString());
-        MLT.restart(xml);
+        MLT.reload(xml);
+        m_undoStack->clear();
+        setWindowModified(true);
         emit producerOpened(false);
     } else {
         Settings.setPlayerProfile(action->data().toString());
@@ -4444,6 +5334,8 @@ void MainWindow::onProfileChanged()
         && (m_timelineDock->selection().isEmpty() || m_timelineDock->currentTrack() == -1)) {
         emit m_timelineDock->selected(multitrack());
     }
+    updateDecklinkActions();
+    updateWindowTitle();
 }
 
 void MainWindow::on_actionAddCustomProfile_triggered()
@@ -4468,7 +5360,9 @@ void MainWindow::on_actionAddCustomProfile_triggered()
         // Use the new profile.
         emit profileChanged();
         if (!xml.isEmpty()) {
-            MLT.restart(xml);
+            MLT.reload(xml);
+            m_undoStack->clear();
+            setWindowModified(true);
             emit producerOpened(false);
         }
     }
@@ -4507,10 +5401,14 @@ void MainWindow::backup()
 
 void MainWindow::backupPeriodically()
 {
-    auto dateTime = QFileInfo(m_currentFile).lastModified();
+    if (m_currentFile.isEmpty())
+        return;
     if (Settings.backupPeriod() > 0 && !kBackupFileRegex.match(m_currentFile).hasMatch()
-        && dateTime.secsTo(QDateTime::currentDateTime()) / 60 > Settings.backupPeriod()) {
+        && m_lastBackupDateTime.secsTo(QDateTime::currentDateTime()) / 60
+               >= Settings.backupPeriod()) {
         backup();
+        m_lastBackupDateTime = QDateTime::currentDateTime();
+        Settings.setLastBackupDateTime(m_currentFile, m_lastBackupDateTime);
     }
 }
 
@@ -4556,6 +5454,27 @@ bool MainWindow::confirmRestartExternalMonitor()
     return dialog.exec() == QMessageBox::Yes;
 }
 
+void MainWindow::updateDecklinkActions()
+{
+    const QAction *checkedExternal = m_externalGroup ? m_externalGroup->checkedAction() : nullptr;
+    const bool isDecklink = checkedExternal
+                            && checkedExternal->data().toString().startsWith("decklink");
+    if (m_keyerMenu)
+        m_keyerMenu->setEnabled(isDecklink);
+    if (m_decklinkHdrAction)
+        m_decklinkHdrAction->setEnabled(isDecklink && MLT.colorTrc() == QLatin1String("smpte2084"));
+}
+
+void MainWindow::resetFilterMenuIfNeeded()
+{
+    // Reset to Favorites if currently set to Color or Audio
+    if (filterController()->metadataModel()->search() == "#color"
+        || filterController()->metadataModel()->filter() == MetadataModel::AudioFilter) {
+        filterController()->metadataModel()->setFilter(MetadataModel::FavoritesFilter);
+        filterController()->metadataModel()->setSearch("");
+    }
+}
+
 void MainWindow::on_actionSystemTheme_triggered()
 {
     Settings.setTheme("system");
@@ -4592,7 +5511,7 @@ void MainWindow::on_actionJobPriorityNormal_triggered()
 
 void MainWindow::on_actionTutorials_triggered()
 {
-    QDesktopServices::openUrl(QUrl("https://www.shotcut.org/tutorials/"));
+    Util::openUrl(QUrl("https://www.shotcut.org/tutorials/"));
 }
 
 void MainWindow::on_actionRestoreLayout_triggered()
@@ -4658,7 +5577,7 @@ void MainWindow::onToolbarVisibilityChanged(bool visible)
 
 void MainWindow::on_menuExternal_aboutToShow()
 {
-#ifdef USE_SCREENS_FOR_EXTERNAL_MONITORING
+    updateDecklinkActions();
     foreach (QAction *action, m_externalGroup->actions()) {
         bool ok = false;
         int i = action->data().toInt(&ok);
@@ -4674,7 +5593,6 @@ void MainWindow::on_menuExternal_aboutToShow()
             }
         }
     }
-#endif
 }
 
 void MainWindow::on_actionUpgrade_triggered()
@@ -4695,7 +5613,7 @@ void MainWindow::on_actionUpgrade_triggered()
             Settings.setAskUpgradeAutomatic(false);
     }
     showStatusMessage("Checking for upgrade...");
-    m_network.get(QNetworkRequest(QUrl("https://check.shotcut.org/version.json")));
+    m_network.get(versionCheckRequest());
 }
 
 void MainWindow::on_actionOpenXML_triggered()
@@ -4714,8 +5632,12 @@ void MainWindow::on_actionOpenXML_triggered()
         QString url = filenames.first();
         MltXmlChecker checker;
         if (checker.check(url) == QXmlStreamReader::NoError) {
-            if (!isCompatibleWithGpuMode(checker))
+            bool converted = false;
+            if (!isCompatibleWithProcessingMode(checker, url, converted)) {
+                showStatusMessage(tr("Incompatible processing mode: ") + url);
                 return;
+            } else if (converted)
+                saveXML(url);
             isXmlRepaired(checker, url);
         } else {
             showStatusMessage(tr("Failed to open ").append(url));
@@ -4775,6 +5697,25 @@ void MainWindow::onDrawingMethodTriggered(QAction *action)
 }
 #endif
 
+void MainWindow::onGpuAdapterTriggered(QAction *action)
+{
+    Settings.setGpuAdapterVendorId(action->property("vendorId").toUInt());
+    Settings.setGpuAdapterDeviceId(action->property("deviceId").toUInt());
+    QMessageBox dialog(QMessageBox::Information,
+                       qApp->applicationName(),
+                       tr("You must restart Shotcut to change the graphics adapter.\n"
+                          "Do you want to restart now?"),
+                       QMessageBox::No | QMessageBox::Yes,
+                       this);
+    dialog.setDefaultButton(QMessageBox::Yes);
+    dialog.setEscapeButton(QMessageBox::No);
+    dialog.setWindowModality(QmlApplication::dialogModality());
+    if (dialog.exec() == QMessageBox::Yes) {
+        m_exitCode = EXIT_RESTART;
+        QApplication::closeAllWindows();
+    }
+}
+
 void MainWindow::on_actionResources_triggered()
 {
     ResourceDialog dialog(this);
@@ -4788,18 +5729,20 @@ void MainWindow::on_actionApplicationLog_triggered()
     TextViewerDialog dialog(this);
     QDir dir = Settings.appDataLocation();
     QFile logFile(dir.filePath("shotcut-log.txt"));
-    logFile.open(QIODevice::ReadOnly | QIODevice::Text);
-    dialog.setText(logFile.readAll());
-    logFile.close();
+    if (logFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        dialog.setText(logFile.readAll());
+        logFile.close();
+    }
     dialog.setWindowTitle(tr("Application Log"));
     const auto previousLogName = dir.filePath("shotcut-log.bak");
     if (QFile::exists(previousLogName)) {
         auto button = dialog.buttonBox()->addButton(tr("Previous"), QDialogButtonBox::ActionRole);
         connect(button, &QAbstractButton::clicked, this, [&]() {
             QFile logFile(previousLogName);
-            logFile.open(QIODevice::ReadOnly | QIODevice::Text);
-            dialog.setText(logFile.readAll());
-            logFile.close();
+            if (logFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                dialog.setText(logFile.readAll());
+                logFile.close();
+            }
             button->setEnabled(false);
         });
     }
@@ -4858,8 +5801,11 @@ void MainWindow::onUpgradeCheckFinished(QNetworkReply *reply)
                 QAction *action = new QAction(
                     tr("Shotcut version %1 is available! Click here to get it.").arg(latest), 0);
                 connect(action, SIGNAL(triggered(bool)), SLOT(onUpgradeTriggered()));
-                if (!json.object().value("url").isUndefined())
-                    m_upgradeUrl = json.object().value("url").toString();
+                if (!json.object().value("url").isUndefined()) {
+                    const QString candidate = json.object().value("url").toString();
+                    if (Util::isHttpsOnHost(candidate, QStringLiteral("shotcut.org")))
+                        m_upgradeUrl = candidate;
+                }
                 showStatusMessage(action, 15 /* seconds */);
             } else {
                 showStatusMessage(tr("You are running the latest version of Shotcut."));
@@ -4871,9 +5817,6 @@ void MainWindow::onUpgradeCheckFinished(QNetworkReply *reply)
         }
     } else {
         LOG_WARNING() << reply->errorString();
-        if (reply->error() == QNetworkReply::UnknownNetworkError) {
-            m_network.get(QNetworkRequest(QUrl("http://check.shotcut.org/version.json")));
-        }
     }
     QAction *action = new QAction(
         tr("Failed to read version.json when checking. Click here to go to the Web site."), 0);
@@ -4884,7 +5827,7 @@ void MainWindow::onUpgradeCheckFinished(QNetworkReply *reply)
 
 void MainWindow::onUpgradeTriggered()
 {
-    QDesktopServices::openUrl(QUrl(m_upgradeUrl));
+    Util::openUrl(QUrl(m_upgradeUrl));
 }
 
 void MainWindow::onClipCopied()
@@ -4939,9 +5882,10 @@ void MainWindow::on_actionExportEDL_triggered()
                 if (!result.isError()) {
                     // Save the result with the export file name.
                     QFile f(saveFileName);
-                    f.open(QIODevice::WriteOnly | QIODevice::Text);
-                    f.write(result.toString().toUtf8());
-                    f.close();
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                        f.write(result.toString().toUtf8());
+                        f.close();
+                    }
                 }
             }
             if (result.isError()) {
@@ -4972,7 +5916,7 @@ void MainWindow::onVideoWidgetImageReady()
     auto *videoWidget = qobject_cast<Mlt::VideoWidget *>(MLT.videoWidget());
     QImage image = videoWidget->image();
     disconnect(videoWidget, SIGNAL(imageReady()), this, nullptr);
-    if (Settings.playerGPU() || Settings.playerPreviewScale()) {
+    if (Settings.isMovit() || Settings.playerPreviewScale()) {
         MLT.setPreviewScale(Settings.playerPreviewScale());
     }
     if (!image.isNull()
@@ -5061,6 +6005,132 @@ void MainWindow::on_actionNew_triggered()
     on_actionClose_triggered();
 }
 
+void MainWindow::on_actionScreenSnapshot_triggered()
+{
+    auto fileName = QmlApplication::getNextProjectFile("screenshot-.png");
+    if (fileName.isEmpty()) {
+        fileName = Settings.savePath() + "/%1.png";
+        fileName = QFileDialog::getSaveFileName(this,
+                                                tr("Screen Snapshot"),
+                                                fileName.arg(tr("screenshot")),
+                                                tr("PNG Files (*.png)"));
+        if (fileName.isEmpty())
+            return;
+
+        // Ensure the filename ends with .png
+        if (!fileName.endsWith(".png", Qt::CaseInsensitive)) {
+            fileName += ".png";
+        }
+    }
+    const bool maximized = windowState() & Qt::WindowMaximized;
+    const auto mode = ScreenCapture::isWayland() ? ScreenCapture::Fullscreen
+                                                 : ScreenCapture::Interactive;
+    m_screenCapture = new ScreenCapture(fileName, mode, this);
+    connect(m_screenCapture, &ScreenCapture::minimizeShotcut, this, [this]() { showMinimized(); });
+    connect(m_screenCapture, &ScreenCapture::finished, this, [=](bool success) {
+        if (success)
+            // Automatically open the captured file
+            QTimer::singleShot(500, this, [this, fileName]() { open(fileName); });
+        if (maximized)
+            showMaximized();
+        else
+            showNormal();
+    });
+    m_screenCapture->startSnapshot();
+}
+
+void MainWindow::on_actionScreenRecording_triggered()
+{
+    QString filenameExtension;
+    auto mode = ScreenCapture::Interactive;
+#ifdef Q_OS_WIN
+    Util::openUrl({"ms-screenclip:?type=recording", QUrl::TolerantMode});
+    return;
+#elif defined(Q_OS_MAC)
+    filenameExtension = ".mov";
+#else
+    bool isGNOMEorKDEonWayland = false;
+    // GNOME and KDE have built-in screen recording compatible with Wayland
+    if (ScreenCapture::isWayland()) {
+        const auto desktop = qEnvironmentVariable("XDG_CURRENT_DESKTOP").toLower();
+        isGNOMEorKDEonWayland = desktop.contains("gnome") || desktop.contains("kde")
+                                || desktop.contains("plasma");
+        if (isGNOMEorKDEonWayland) {
+            filenameExtension = ".webm";
+            mode = ScreenCapture::Fullscreen;
+        }
+    } else {
+        filenameExtension = ".mp4";
+    }
+#endif
+    QString fileName;
+    if (!filenameExtension.isEmpty()) {
+        fileName = QmlApplication::getNextProjectFile("screen-" + filenameExtension);
+        if (fileName.isEmpty()) {
+            fileName = Settings.savePath() + "/%1" + filenameExtension;
+            fileName = QFileDialog::getSaveFileName(this,
+                                                    tr("Screen Recording"),
+                                                    fileName.arg(tr("screen")),
+                                                    QString("%1 %2 (*%3)")
+                                                        .arg(filenameExtension.toUpper(),
+                                                             tr("Files"),
+                                                             filenameExtension));
+            if (fileName.isEmpty())
+                return;
+
+            // Ensure the filename ends with extension
+            if (!fileName.endsWith(filenameExtension, Qt::CaseInsensitive)) {
+                fileName += filenameExtension;
+            }
+        }
+    }
+#ifdef Q_OS_MAC
+    ScreenCaptureJob *job = new ScreenCaptureJob(tr("Screen Recording"), fileName, QRect(), true);
+    JOBS.add(job);
+    return;
+#elif defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    // On Linux with Wayland and not GNOME or KDE
+    if (ScreenCapture::isWayland() && !isGNOMEorKDEonWayland) {
+        // Let user pick a program to use on Wayland and not GNOME or KDE.
+        // OBS Studio (default) supports Wayland.
+        QString exePath = Settings.screenRecorderPath();
+
+        // Check if saved path is still valid
+        if (!exePath.isEmpty() && !QFile::exists(exePath)) {
+            exePath.clear();
+        }
+
+        // If not found, prompt user
+        if (exePath.isEmpty()) {
+            exePath = Util::getExecutable(this);
+            if (exePath.isEmpty()) {
+                return; // User cancelled
+            }
+            Settings.setScreenRecorderPath(exePath);
+        }
+
+        // Launch the screen recorder
+        if (Util::startDetached(exePath, QStringList())) {
+            showStatusMessage(tr("Screen recorder launched"));
+        } else {
+            showStatusMessage(tr("Failed to launch screen recorder"));
+        }
+        return;
+    }
+#endif
+    m_screenCapture = new ScreenCapture(fileName, mode, this);
+    connect(m_screenCapture, &ScreenCapture::minimizeShotcut, this, [this]() { showMinimized(); });
+    connect(m_screenCapture,
+            &ScreenCapture::beginRecording,
+            this,
+            [=](const QRect &rect, bool recordAudio) {
+                ScreenCaptureJob *job
+                    = new ScreenCaptureJob(tr("Screen Recording"), fileName, rect, recordAudio);
+                JOBS.add(job);
+            });
+    m_screenCapture->startRecording();
+}
+
 void MainWindow::on_actionKeyboardShortcuts_triggered()
 {
     auto name = QString::fromLatin1("actionsDialog");
@@ -5094,6 +6164,7 @@ void MainWindow::on_actionLayoutLogging_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionLayoutEditing_triggered()
@@ -5111,6 +6182,7 @@ void MainWindow::on_actionLayoutEditing_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionLayoutEffects_triggered()
@@ -5128,6 +6200,7 @@ void MainWindow::on_actionLayoutEffects_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionLayoutColor_triggered()
@@ -5148,6 +6221,9 @@ void MainWindow::on_actionLayoutColor_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    // Set filter menu to Video filters for Color layout
+    filterController()->metadataModel()->setFilter(MetadataModel::VideoFilter);
+    filterController()->metadataModel()->setSearch("#color");
 }
 
 void MainWindow::on_actionLayoutAudio_triggered()
@@ -5168,6 +6244,9 @@ void MainWindow::on_actionLayoutAudio_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    // Set filter menu to Audio filters for Audio layout
+    filterController()->metadataModel()->setFilter(MetadataModel::AudioFilter);
+    filterController()->metadataModel()->setSearch("");
 }
 
 void MainWindow::on_actionLayoutPlayer_triggered()
@@ -5189,6 +6268,7 @@ void MainWindow::on_actionLayoutPlayer_triggered()
         restoreState(state);
     }
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionLayoutPlaylist_triggered()
@@ -5223,6 +6303,7 @@ void MainWindow::on_actionLayoutClip_triggered()
     m_filtersDock->show();
     m_filtersDock->raise();
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionLayoutAdd_triggered()
@@ -5259,6 +6340,7 @@ void MainWindow::onLayoutTriggered(QAction *action)
     clearCurrentLayout();
     restoreState(Settings.layoutState(action->text()));
     Settings.setWindowState(saveState());
+    resetFilterMenuIfNeeded();
 }
 
 void MainWindow::on_actionProfileRemove_triggered()
@@ -5352,9 +6434,18 @@ void MainWindow::onOpenOtherTriggered(QWidget *widget)
 
 void MainWindow::onOpenOtherFinished(int result)
 {
+    // Handle screen capture custom result codes
+    if (result == 42) { // Screen Snapshot
+        on_actionScreenSnapshot_triggered();
+        return;
+    } else if (result == 43) { // Screen Recording
+        on_actionScreenRecording_triggered();
+        return;
+    }
+
     if (QDialog::Rejected == result || !m_producerWidget)
         return;
-    if (AbstractProducerWidget::isDevice(m_producerWidget.get()) && !Settings.playerGPU())
+    if (AbstractProducerWidget::isDevice(m_producerWidget.get()) && !Settings.isMovit())
         closeProducer();
 
     const auto name = m_producerWidget->objectName();
@@ -5387,7 +6478,7 @@ void MainWindow::onOpenOtherFinished(int result)
         auto trackType = (QLatin1String("ToneProducerWidget") == name) ? AudioTrackType
                                                                        : VideoTrackType;
         auto trackIndex = m_timelineDock->addTrackIfNeeded(trackType);
-        m_timelineDock->overwrite(trackIndex, -1, MLT.XML(producer), true);
+        m_timelineDock->overwrite(trackIndex, -1, MLT.XML(producer), false);
         delete producer;
     }
     if (QLatin1String("TextProducerWidget") == name) {
@@ -5426,6 +6517,40 @@ void MainWindow::onOpenOtherTriggered()
         onOpenOtherTriggered(new BlipProducerWidget(this));
 }
 
+void MainWindow::onHtmlGeneratorTriggered()
+{
+    if (!Util::isChromiumAvailable()) {
+        QMessageBox
+            dialog(QMessageBox::Warning,
+                   QApplication::applicationName(),
+                   this->tr(
+                           "<p>This feature requires Google Chrome or a Chromium-based browser.</p>"
+                           "<p>If you already installed one it could not be "
+                           "found at the expected location: <tt>%1</tt></p><p>Click <b>OK</b> to "
+                           "continue and locate the program on your system.</p>")
+                       .arg(Settings.chromiumPath()),
+                   QMessageBox::Cancel | QMessageBox::Ok,
+                   this);
+        dialog.setWindowModality(QmlApplication::dialogModality());
+        dialog.setDefaultButton(QMessageBox::Ok);
+        dialog.setEscapeButton(QMessageBox::Cancel);
+        if (QMessageBox::Cancel == dialog.exec())
+            return;
+
+        const auto executable = Util::getExecutable(this);
+        if (executable.isEmpty())
+            return;
+        Settings.setChromiumPath(executable);
+    }
+    // Create a color producer with special property and open it
+    auto producer = new Mlt::Producer(MLT.profile(), "color", "#00000000");
+    producer->set(kPrivateProducerProperty, "htmlGenerator");
+    open(producer, false);
+    m_propertiesDock->show();
+    m_propertiesDock->raise();
+    m_producerWidget.reset();
+}
+
 void MainWindow::on_actionClearRecentOnExit_toggled(bool arg1)
 {
     Settings.setClearRecent(arg1);
@@ -5437,29 +6562,41 @@ void MainWindow::on_actionClearRecentOnExit_toggled(bool arg1)
 
 void MainWindow::onSceneGraphInitialized()
 {
-    if (Settings.playerGPU() && Settings.playerWarnGPU()) {
-        QMessageBox dialog(QMessageBox::Warning,
-                           qApp->applicationName(),
-                           tr("GPU effects are EXPERIMENTAL, UNSTABLE and UNSUPPORTED! Unsupported "
-                              "means do not report bugs about it.\n\n"
-                              "Do you want to disable GPU effects and restart Shotcut?"),
-                           QMessageBox::No | QMessageBox::Yes,
-                           this);
+    if (Settings.isMovit() && Settings.playerWarnGPU()) {
+        QMessageBox
+            dialog(QMessageBox::Warning,
+                   qApp->applicationName(),
+                   tr("GPU processing is EXPERIMENTAL, UNSTABLE and UNSUPPORTED! Unsupported "
+                      "means do not report bugs about it.\n\n"
+                      "Do you want to disable GPU processing and restart Shotcut?"),
+                   QMessageBox::No | QMessageBox::Yes,
+                   this);
         dialog.setDefaultButton(QMessageBox::Yes);
         dialog.setEscapeButton(QMessageBox::No);
         dialog.setWindowModality(QmlApplication::dialogModality());
         if (dialog.exec() == QMessageBox::Yes) {
-            ui->actionGPU->setChecked(false);
+            Settings.setProcessingMode(ShotcutSettings::Native8Cpu);
             m_exitCode = EXIT_RESTART;
             QApplication::closeAllWindows();
-        } else {
-            ui->actionGPU->setVisible(true);
         }
-    } else {
-        ui->actionGPU->setVisible(true);
     }
     auto videoWidget = (Mlt::VideoWidget *) &(MLT);
     videoWidget->setBlankScene();
+}
+
+void MainWindow::adjustMainToolbar()
+{
+    if (Settings.textUnderIcons() && this->width() < 1590) {
+        ui->mainToolBar->removeAction(ui->actionFiles);
+        ui->mainToolBar->removeAction(ui->actionMarkers);
+        ui->mainToolBar->removeAction(ui->actionNotes);
+        ui->mainToolBar->removeAction(ui->actionHistory);
+    } else if (!ui->mainToolBar->actions().contains(ui->actionFiles)) {
+        ui->mainToolBar->insertAction(ui->actionTimeline, ui->actionFiles);
+        ui->mainToolBar->insertAction(ui->actionKeyframes, ui->actionMarkers);
+        ui->mainToolBar->insertAction(ui->actionPlaylist, ui->actionNotes);
+        ui->mainToolBar->insertAction(ui->actionEncode, ui->actionHistory);
+    }
 }
 
 void MainWindow::on_actionShowTextUnderIcons_toggled(bool b)
@@ -5467,11 +6604,7 @@ void MainWindow::on_actionShowTextUnderIcons_toggled(bool b)
     ui->mainToolBar->setToolButtonStyle(b ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
     Settings.setTextUnderIcons(b);
     updateLayoutSwitcher();
-    if (b && this->width() < 1900) {
-        ui->mainToolBar->removeAction(ui->actionFiles);
-        ui->mainToolBar->removeAction(ui->actionMarkers);
-        ui->mainToolBar->removeAction(ui->actionNotes);
-    }
+    adjustMainToolbar();
 }
 
 void MainWindow::on_actionShowSmallIcons_toggled(bool b)
@@ -5538,6 +6671,19 @@ void MainWindow::on_actionPreview1080_triggered(bool checked)
         setPreviewScale(1080);
         m_player->showIdleStatus();
     }
+}
+
+void MainWindow::on_actionPreviewHardwareDecoder_triggered(bool checked)
+{
+    Settings.setPlayerPreviewHardwareDecoder(checked);
+    MLT.configureHardwareDecoder(checked);
+    LongUiTask longTask(checked ? tr("Turn Hardware Decoder On") : tr("Turn Hardware Decoder Off"));
+    QFuture<int> future = QtConcurrent::run([=]() {
+        MLT.reload(QString());
+        emit producerOpened(false);
+        return 0;
+    });
+    longTask.wait<int>(tr("Reloading"), future);
 }
 
 QUuid MainWindow::timelineClipUuid(int trackIndex, int clipIndex)
@@ -5615,7 +6761,12 @@ int MainWindow::bottomVideoTrackIndex() const
 
 void MainWindow::on_actionTopics_triggered()
 {
-    QDesktopServices::openUrl(QUrl("https://www.shotcut.org/howtos/"));
+    Util::openUrl(QUrl("https://www.shotcut.org/howtos/"));
+}
+
+void MainWindow::on_actionWhatsThis_triggered()
+{
+    QWhatsThis::enterWhatsThisMode();
 }
 
 void MainWindow::on_actionSync_triggered()
@@ -5631,7 +6782,9 @@ void MainWindow::on_actionUseProxy_triggered(bool checked)
     if (MLT.producer()) {
         QDir dir(m_currentFile.isEmpty() ? QDir::tempPath() : QFileInfo(m_currentFile).dir());
         QScopedPointer<QTemporaryFile> tmp(new QTemporaryFile(dir.filePath("shotcut-XXXXXX.mlt")));
-        tmp->open();
+        if (!tmp->open()) {
+            return;
+        }
         tmp->close();
         QString fileName = tmp->fileName();
         tmp->remove();
@@ -5676,9 +6829,7 @@ void MainWindow::on_actionUseProxy_triggered(bool checked)
                     QMessageBox dialog(
                         QMessageBox::Question,
                         qApp->applicationName(),
-                        tr("Do you want to create missing proxies for every file in this "
-                           "project?\n\n"
-                           "You must reopen your project after all proxy jobs are finished."),
+                        tr("Do you want to create missing proxies for every file in this project?"),
                         QMessageBox::No | QMessageBox::Yes,
                         this);
                     dialog.setWindowModality(QmlApplication::dialogModality());
@@ -5823,6 +6974,10 @@ void MainWindow::updateLayoutSwitcher()
             button->setAutoRaise(true);
             button->setDefaultAction(ui->actionLayoutPlayer);
             layoutGrid->addWidget(button, 1, 2, Qt::AlignCenter);
+            layoutSwitcher->setStyleSheet(
+                "QToolButton { border-radius: 8px; }"
+                "QToolButton:checked { background-color: palette(highlight);"
+                " color: palette(highlighted-text); }");
         }
         ui->mainToolBar->removeAction(ui->actionLayoutLogging);
         ui->mainToolBar->removeAction(ui->actionLayoutEditing);
@@ -5843,6 +6998,20 @@ void MainWindow::updateLayoutSwitcher()
             ui->mainToolBar->insertAction(ui->dummyAction, ui->actionLayoutColor);
             ui->mainToolBar->insertAction(ui->dummyAction, ui->actionLayoutAudio);
             ui->mainToolBar->insertAction(ui->dummyAction, ui->actionLayoutPlayer);
+        }
+        const QString layoutBtnStyle = QStringLiteral(
+            "QToolButton { border-radius: 8px; }"
+            "QToolButton:checked { background-color: palette(highlight);"
+            " color: palette(highlighted-text); }");
+        const QList<QAction *> layoutActions{ui->actionLayoutLogging,
+                                             ui->actionLayoutEditing,
+                                             ui->actionLayoutEffects,
+                                             ui->actionLayoutColor,
+                                             ui->actionLayoutAudio,
+                                             ui->actionLayoutPlayer};
+        for (auto *action : layoutActions) {
+            if (auto *btn = qobject_cast<QToolButton *>(ui->mainToolBar->widgetForAction(action)))
+                btn->setStyleSheet(layoutBtnStyle);
         }
     }
 }
@@ -5886,11 +7055,11 @@ void MainWindow::on_actionExportChapters_triggered()
     std::sort(uniqueColors.begin(), uniqueColors.end(), [=](const QColor &a, const QColor &b) {
         if (a.hue() == b.hue()) {
             if (a.saturation() == b.saturation()) {
-                return a.value() <= b.value();
+                return a.value() < b.value();
             }
-            return a.saturation() <= b.saturation();
+            return a.saturation() < b.saturation();
         }
-        return a.hue() <= b.hue();
+        return a.hue() < b.hue();
     });
     QStringList colors;
     for (auto &color : uniqueColors) {
@@ -5968,9 +7137,10 @@ void MainWindow::on_actionExportChapters_triggered()
                 if (!result.isError()) {
                     // Save the result with the export file name.
                     QFile f(saveFileName);
-                    f.open(QIODevice::WriteOnly | QIODevice::Text);
-                    f.write(result.toString().toUtf8());
-                    f.close();
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                        f.write(result.toString().toUtf8());
+                        f.close();
+                    }
                 }
             }
             if (result.isError()) {
@@ -6049,4 +7219,35 @@ void MainWindow::showSettingsMenu() const
     point = ui->menuBar->mapToGlobal(point);
 #endif
     ui->menuSettings->popup(point, ui->menuSettings->defaultAction());
+}
+
+void MainWindow::on_actionLeaveSafeMode_triggered()
+{
+    bool restart = false;
+    if (Settings.safeMode()) {
+        QMessageBox dialog(QMessageBox::Question,
+                           qApp->applicationName(),
+                           tr("Safe mode may have enabled because Shotcut crashed during startup.\n"
+                              "Safe mode disables external plugins.\n"
+                              "\n"
+                              "Do you want to turn off safe mode and restart now?"),
+                           QMessageBox::No | QMessageBox::Yes,
+                           this);
+        dialog.setDefaultButton(QMessageBox::Yes);
+        dialog.setEscapeButton(QMessageBox::No);
+        dialog.setWindowModality(QmlApplication::dialogModality());
+        if (dialog.exec() == QMessageBox::Yes) {
+            Settings.setSafeMode(false);
+            restart = true;
+        }
+    } else {
+        Settings.setSafeMode(true);
+        restart = true;
+    }
+    if (restart) {
+        Settings.sync();
+        Mlt::Controller::setSafeMode();
+        m_exitCode = EXIT_RESTART;
+        QApplication::closeAllWindows();
+    }
 }

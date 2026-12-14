@@ -9,30 +9,12 @@ Metadata {
     keywords: qsTr('spherical fill blur zenith nadir', 'search keywords for the 360: Cap Top & Bottom video filter') + ' 360: cap top & bottom bigsh0t'
     objectName: "bigsh0t_eq_cap"
     qml: "ui.qml"
+    help: 'https://forum.shotcut.org/t/350-cap-top-bottom-video-filter/48129/1'
+
     keyframes {
         allowAnimateIn: true
         allowAnimateOut: true
-        simpleProperties: [
-            "topStart",
-            "topEnd",
-            "topBlendIn",
-            "topBlendOut",
-            "topFadeIn",
-            "topBlurWidthStart",
-            "topBlurWidthEnd",
-            "topBlurHeightStart",
-            "topBlurHeightEnd",
-
-            "bottomStart",
-            "bottomEnd",
-            "bottomBlendIn",
-            "bottomBlendOut",
-            "bottomFadeIn",
-            "bottomBlurWidthStart",
-            "bottomBlurWidthEnd",
-            "bottomBlurHeightStart",
-            "bottomBlurHeightEnd"
-        ]
+        simpleProperties: ["topStart", "topEnd", "topBlendIn", "topBlendOut", "topFadeIn", "topBlurWidthStart", "topBlurWidthEnd", "topBlurHeightStart", "topBlurHeightEnd", "bottomStart", "bottomEnd", "bottomBlendIn", "bottomBlendOut", "bottomFadeIn", "bottomBlurWidthStart", "bottomBlurWidthEnd", "bottomBlurHeightStart", "bottomBlurHeightEnd"]
         parameters: [
             Parameter {
                 name: qsTr('topStart')
@@ -97,7 +79,6 @@ Metadata {
                 minimum: 0
                 maximum: 90
             },
-
             Parameter {
                 name: qsTr('bottomStart')
                 property: 'bottomStart'

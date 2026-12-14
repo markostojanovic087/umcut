@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -30,6 +30,8 @@ Rectangle {
     property bool isLocked: false
     property alias clipCount: repeater.count
     property bool isMute: false
+    property int contentFrames: 0
+    property bool relayoutPending: false
 
     signal clipClicked(var clip, var track, var mouse)
     signal clipRightClicked(var clip, var track, var mouse)
@@ -39,8 +41,11 @@ Rectangle {
     signal checkSnap(var clip)
 
     function redrawWaveforms(force) {
-        for (var i = 0; i < repeater.count; i++)
-            repeater.itemAt(i).generateWaveform(force);
+        for (var i = 0; i < repeater.count; i++) {
+            var clip = repeater.itemAt(i);
+            if (clip && (force || !clip.elided))
+                clip.generateWaveform(force);
+        }
     }
 
     function remakeWaveforms(force) {
@@ -65,6 +70,45 @@ Rectangle {
         return repeater.itemAt(index);
     }
 
+    function scheduleClipLayout() {
+        // Queue one layout. A drop emits many row and duration changes, and each
+        // one used to re-read StartRole for every clip.
+        if (relayoutPending)
+            return;
+        relayoutPending = true;
+        Qt.callLater(trackRoot.applyClipLayout);
+    }
+
+    function applyClipLayout() {
+        relayoutPending = false;
+        const n = repeater.count;
+        const clips = [];
+        for (let i = 0; i < n; i++) {
+            const clip = repeater.itemAt(i);
+            // A missing delegate would drop its duration and pull later clips left.
+            // onItemAdded schedules the next pass.
+            if (!clip)
+                return;
+            clips.push(clip);
+        }
+        let frame = 0;
+        for (let i = 0; i < n; i++) {
+            // Skip the placeholder before a clip dragged to another track; its duration role may be unset.
+            if (placeHolderAdded && i + 1 < n && clips[i].isBlank && clips[i + 1].parent !== clipRow)
+                continue;
+            const start = frame;
+            // Playlist start is the sum of entry lengths, including a transition
+            // and the clips shortened on either side of it.
+            frame += clips[i].clipDuration;
+            // Do not assign clipStart. That removes its binding.
+            if (!clips[i].hasLaidOutStart || clips[i].laidOutStart !== start) {
+                clips[i].laidOutStart = start;
+                clips[i].hasLaidOutStart = true;
+            }
+        }
+        contentFrames = frame;
+    }
+
     color: 'transparent'
     width: clipRow.width
     onIsMuteChanged: {
@@ -83,12 +127,18 @@ Rectangle {
             mltService: typeof model.mlt_service !== 'undefined' ? model.mlt_service : ""
             inPoint: typeof model.in !== 'undefined' ? model.in : 0
             outPoint: typeof model.out !== 'undefined' ? model.out : 0
+            // model.start until the prefix sum is stored. Assigning clipStart
+            // would drop this binding. hasLaidOutStart stops later row moves
+            // from reading StartRole again.
+            clipStart: hasLaidOutStart ? laidOutStart : (typeof model.start !== 'undefined' ? model.start : 0)
+            // originalClipIndex is assigned on press, so it no longer follows the row.
+            onReadonlyClipIndexChanged: trackRoot.scheduleClipLayout()
+            onClipDurationChanged: trackRoot.scheduleClipLayout()
             isBlank: typeof model.blank !== 'undefined' ? model.blank : false
             isAudio: typeof model.audio !== 'undefined' ? model.audio : false
             isTransition: typeof model.isTransition !== 'undefined' ? model.isTransition : false
+            isAdjustment: typeof model.isAdjustment !== 'undefined' ? model.isAdjustment : false
             isFiltered: typeof model.filtered !== 'undefined' ? model.filtered : false
-            audioLevels: typeof model.audioLevels !== 'undefined' ? model.audioLevels : ""
-            width: typeof model.duration !== 'undefined' ? model.duration * timeScale : 0
             height: trackRoot.height
             trackIndex: trackRoot.DelegateModel.itemsIndex
             fadeIn: typeof model.fadeIn !== 'undefined' ? model.fadeIn : 0
@@ -97,7 +147,7 @@ Rectangle {
             adjustGainEnabled: typeof model.gainEnabled !== 'undefined' ? model.gainEnabled : 0
             hash: typeof model.hash !== 'undefined' ? model.hash : 0
             speed: typeof model.speed !== 'undefined' ? model.speed : 1
-            audioIndex: typeof model.audioindex !== 'undefined' ? model.audioIndex : 0
+            audioIndex: typeof model.audioIndex !== 'undefined' ? model.audioIndex : ""
             group: typeof model.group !== 'undefined' ? model.group : -1
             selected: Logic.selectionContains(timeline.selection, trackIndex, index)
             isTrackMute: trackRoot.isMute
@@ -124,15 +174,16 @@ Rectangle {
                     if (clipIndexChanged)
                         frame = Math.round((clipAt(clipIndex).x + clip.x - clip.originalX) / timeScale);
                 }
-                // Remove the placeholder inserted in onDraggedToTrack
                 if (placeHolderAdded) {
                     placeHolderAdded = false;
                     root.resetDrag();
-                    multitrack.reload(true);
+                    // Remove the visual-only placeholder to resync DelegateModel before model mutation
+                    trackModel.items.remove(clip.originalClipIndex);
                 }
                 if (!timeline.moveClip(fromTrack, toTrack, clipIndex, frame, settings.timelineRipple)) {
                     clip.x = clip.originalX;
                     clip.trackIndex = clip.originalTrackIndex;
+                    multitrack.reload(true);
                 }
             }
             onDragged: (clip, mouse) => {
@@ -158,6 +209,20 @@ Rectangle {
                 bubbleHelp.show(s);
             }
             onTrimmingIn: (clip, delta, mouse) => {
+                if (clip.isTransition) {
+                    // Require 2 accumulated drag-frames per 1 frame applied to each side.
+                    const halfDelta = clip.originalX >= 2 ? 1 : clip.originalX <= -2 ? -1 : 0;
+                    if (halfDelta !== 0) {
+                        if (timeline.resizeTransition(trackRoot.DelegateModel.itemsIndex, clip.DelegateModel.itemsIndex, halfDelta)) {
+                            clip.originalX -= halfDelta * 2;
+                            const s = application.timeFromFrames(clip.clipDuration);
+                            bubbleHelp.show(s.substring(3));
+                        } else {
+                            clip.originalX -= delta;
+                        }
+                    }
+                    return;
+                }
                 const originalDelta = delta;
                 const roll = mouse.modifiers & Qt.ControlModifier;
                 const ripple = !roll && (settings.timelineRipple || (mouse.modifiers & Qt.ShiftModifier));
@@ -181,6 +246,11 @@ Rectangle {
                 }
             }
             onTrimmedIn: clip => {
+                if (clip.isTransition) {
+                    bubbleHelp.hide();
+                    timeline.commitTrimCommand();
+                    return;
+                }
                 multitrack.notifyClipIn(trackRoot.DelegateModel.itemsIndex, clip.DelegateModel.itemsIndex);
                 // Notify out point of clip A changed when trimming to add a transition.
                 if (clip.DelegateModel.itemsIndex > 1 && repeater.itemAt(clip.DelegateModel.itemsIndex - 1).isTransition)
@@ -189,6 +259,20 @@ Rectangle {
                 timeline.commitTrimCommand();
             }
             onTrimmingOut: (clip, delta, mouse) => {
+                if (clip.isTransition) {
+                    // Require 2 accumulated drag-frames per 1 frame applied to each side.
+                    const halfDelta = clip.originalX >= 2 ? 1 : clip.originalX <= -2 ? -1 : 0;
+                    if (halfDelta !== 0) {
+                        if (timeline.resizeTransition(trackRoot.DelegateModel.itemsIndex, clip.DelegateModel.itemsIndex, halfDelta)) {
+                            clip.originalX -= halfDelta * 2;
+                            const s = application.timeFromFrames(clip.clipDuration);
+                            bubbleHelp.show(s.substring(3));
+                        } else {
+                            clip.originalX -= delta;
+                        }
+                    }
+                    return;
+                }
                 const originalDelta = delta;
                 const roll = mouse.modifiers & Qt.ControlModifier;
                 const ripple = !roll && (settings.timelineRipple || (mouse.modifiers & Qt.ShiftModifier));
@@ -212,6 +296,11 @@ Rectangle {
                 }
             }
             onTrimmedOut: clip => {
+                if (clip.isTransition) {
+                    bubbleHelp.hide();
+                    timeline.commitTrimCommand();
+                    return;
+                }
                 multitrack.notifyClipOut(trackRoot.DelegateModel.itemsIndex, clip.DelegateModel.itemsIndex);
                 // Notify in point of clip B changed when trimming to add a transition.
                 if (clip.DelegateModel.itemsIndex + 2 < repeater.count && repeater.itemAt(clip.DelegateModel.itemsIndex + 1).isTransition)
@@ -226,6 +315,7 @@ Rectangle {
                         "name": '',
                         "resource": '',
                         "duration": clip.clipDuration,
+                        "start": clip.clipStart,
                         "mlt_service": '<producer',
                         "in": 0,
                         "out": clip.clipDuration - 1,
@@ -243,8 +333,8 @@ Rectangle {
             onDropped: clip => {
                 timeline.selection = [];
                 if (placeHolderAdded) {
-                    multitrack.reload(true);
                     placeHolderAdded = false;
+                    trackModel.items.remove(clip.originalClipIndex);
                 }
             }
             Component.onCompleted: {
@@ -255,13 +345,18 @@ Rectangle {
         }
     }
 
-    Row {
+    Item {
         id: clipRow
+
+        height: parent.height
+        width: Math.max(1, trackRoot.contentFrames * trackRoot.timeScale)
 
         Repeater {
             id: repeater
 
             model: trackModel
+            onCountChanged: trackRoot.scheduleClipLayout()
+            onItemAdded: trackRoot.scheduleClipLayout()
         }
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2024 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -31,7 +31,8 @@ public:
             const QString &xml,
             int frameRateNum,
             int frameRateDen,
-            QThread::Priority priority = Settings.jobPriority());
+            QThread::Priority priority = Settings.jobPriority(),
+            bool useHardwareDecoder = Settings.encodeHardwareDecoder());
     MeltJob(const QString &name, const QStringList &args, int frameRateNum, int frameRateDen);
     MeltJob(const QString &name,
             const QString &xml,
@@ -43,18 +44,19 @@ public:
     QString xmlPath() const { return m_xml->fileName(); }
     void setIsStreaming(bool streaming);
     void setUseMultiConsumer(bool multi = true);
+    void setAttachPlacebo(bool attach = true);
     void setInAndOut(int in, int out);
 
 public slots:
-    void start();
+    void start() override;
     void onViewXmlTriggered();
 
 protected slots:
     virtual void onOpenTiggered();
-    virtual void onFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onFinished(int exitCode, QProcess::ExitStatus exitStatus) override;
     void onShowFolderTriggered();
     void onShowInFilesTriggered();
-    void onReadyRead();
+    void onReadyRead() override;
 
 protected:
     QScopedPointer<QTemporaryFile> m_xml;
@@ -66,6 +68,8 @@ private:
     int m_currentFrame;
     Mlt::Profile m_profile;
     bool m_useMultiConsumer;
+    bool m_attachPlacebo;
+    bool m_useHardwareDecoder;
     int m_in{-1};
     int m_out{-1};
 };

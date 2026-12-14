@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015-2022 Meltytech, LLC
+ * Copyright (c) 2015-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -35,6 +35,7 @@ AudioPeakMeterScopeWidget::AudioPeakMeterScopeWidget()
     LOG_DEBUG() << "begin";
     qRegisterMetaType<QVector<double>>("QVector<double>");
     setAutoFillBackground(true);
+    setWhatsThis("https://forum.shotcut.org/t/audio-peak-meter-scope/12918/1");
     QVBoxLayout *vlayout = new QVBoxLayout(this);
     vlayout->setContentsMargins(4, 4, 4, 4);
     m_audioMeter = new AudioMeterWidget(this);
@@ -55,7 +56,7 @@ void AudioPeakMeterScopeWidget::refreshScope(const QSize & /*size*/, bool /*full
             int channels = sFrame.get_audio_channels();
             int samples = sFrame.get_audio_samples();
             QVector<double> levels;
-            const int16_t *audio = sFrame.get_audio();
+            const int16_t *audio = static_cast<const int16_t *>(sFrame.get_audio(mlt_audio_s16));
             for (int c = 0; c < channels; c++) {
                 int16_t peak = 0;
                 const int16_t *p = audio + c;

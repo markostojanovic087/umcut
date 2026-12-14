@@ -1,6 +1,7 @@
 /*****************************************************************************
  * 
  * Copyright 2016 Varol Okan. All rights reserved.
+ * Copyright (c) 2020-2026 Meltytech, LLC
  * 
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,6 +24,29 @@
 #include "constants.h"
 #include "box.h"
 
+namespace {
+
+bool hasValidIndexCount(const Box *box, bool bigMode, uint32_t count)
+{
+  constexpr uint32_t kIndexHeaderSize = 8;
+  const uint32_t entrySize = bigMode ? sizeof(uint64_t) : sizeof(uint32_t);
+  return box->m_iContentSize >= kIndexHeaderSize
+      && count <= (box->m_iContentSize - kIndexHeaderSize) / entrySize;
+}
+
+bool hasIndexHeader(const Box *box)
+{
+  return box->m_iContentSize >= 8;
+}
+
+void setCopyFailed(std::fstream &fsIn, std::fstream &fsOut)
+{
+  fsIn.setstate(std::ios::failbit);
+  fsOut.setstate(std::ios::failbit);
+}
+
+} // namespace
+
 Box::Box ( )
 {
   memset ( (char *)m_name, ' ', sizeof ( m_name ) );
@@ -35,7 +59,7 @@ Box::Box ( )
 
 Box::~Box ( )
 {
-  delete m_pContents;
+  delete[] m_pContents;
   m_pContents = NULL;
   m_iContentSize = m_iHeaderSize = m_iPosition = 0;
 }
@@ -197,15 +221,12 @@ Box *Box::load ( std::fstream &fs, uint32_t iPos, uint32_t iEnd )
     iSize = readUint64 ( fs );
     iHeaderSize = 16;
   }
-  if ( iSize < 8 )  { 
+  if ( iPos > iEnd || iSize < iHeaderSize
+       || iSize > static_cast<uint64_t>(iEnd - iPos) )  {
     std::cerr << "Error, invalid size " << iSize << " in " << name << " at " << iPos << std::endl;
     return NULL;
   }
 
-  if ( iPos + iSize > iEnd )  {
-    std::cerr << "Error: Leaf box size exceeds bounds." << std::endl;
-    return NULL;
-  }
   Box *pNewBox = new Box ( );
   memcpy ( pNewBox->m_name, name, sizeof ( name ) );
   pNewBox->m_iPosition    = iPos;
@@ -291,11 +312,19 @@ void Box::tag_copy ( std::fstream &fsIn, std::fstream &fsOut, int32_t iSize )
   m_pContents = new uint8_t[block_size + 1];
   while ( iSize > block_size )  {
     fsIn.read   ( (char *)m_pContents, block_size );
-    fsOut.write ( (char *)m_pContents, block_size );
+    std::streamsize bytesRead = fsIn.gcount ( );
+    fsOut.write ( (char *)m_pContents, bytesRead );
+    if ( bytesRead != block_size || !fsOut ) {
+      setCopyFailed ( fsIn, fsOut );
+      return;
+    }
     iSize -= block_size;
   }
   fsIn.read   ( (char *)m_pContents, iSize );
-  fsOut.write ( (char *)m_pContents, iSize );
+  std::streamsize bytesRead = fsIn.gcount ( );
+  fsOut.write ( (char *)m_pContents, bytesRead );
+  if ( bytesRead != iSize || !fsOut )
+    setCopyFailed ( fsIn, fsOut );
 }
 
 void Box::index_copy ( std::fstream &fsIn, std::fstream &fsOut, Box *pBox, bool bBigMode, int32_t iDelta )
@@ -305,6 +334,11 @@ void Box::index_copy ( std::fstream &fsIn, std::fstream &fsOut, Box *pBox, bool 
   // bBigMode: if true == BigEndian Uint64, else BigEndian Int32
   // iDelta: int, offset change for index entries.
   std::fstream &fs = fsIn;
+  if ( ! hasIndexHeader ( pBox ) ) {
+    std::cerr << "Error: index table is missing its header." << std::endl;
+    return;
+  }
+
   if ( ! pBox->m_pContents )
     fs.seekg ( pBox->content_start ( ) );
   else  {
@@ -314,6 +348,11 @@ void Box::index_copy ( std::fstream &fsIn, std::fstream &fsOut, Box *pBox, bool 
 
   uint32_t iHeader = readUint32 ( fs );
   uint32_t iValues = readUint32 ( fs );
+
+  if ( ! hasValidIndexCount ( pBox, bBigMode, iValues ) ) {
+    std::cerr << "Error: index table exceeds box bounds." << std::endl;
+    return;
+  }
  
   writeUint32 ( fsOut, iHeader );
   writeUint32 ( fsOut, iValues );
@@ -355,11 +394,21 @@ uint64_t Box::uint64FromCont ( int32_t &iIDX )
 
 void Box::index_copy_from_contents ( std::fstream &fsOut, Box *pBox, bool bBigMode, int32_t iDelta )
 {
-  (void) pBox; // unused
+  if ( ! hasIndexHeader ( pBox ) ) {
+    std::cerr << "Error: index table is missing its header." << std::endl;
+    return;
+  }
+
   int32_t iIDX = 0;
 
   uint32_t iHeader = uint32FromCont ( iIDX );
   uint32_t iValues = uint32FromCont ( iIDX );
+
+  if ( ! hasValidIndexCount ( pBox, bBigMode, iValues ) ) {
+    std::cerr << "Error: index table exceeds box bounds." << std::endl;
+    return;
+  }
+
   writeUint32 ( fsOut, iHeader );
   writeUint32 ( fsOut, iValues );
   if ( bBigMode )  {
@@ -387,4 +436,3 @@ void Box::co64_copy  ( std::fstream &fsIn, std::fstream &fsOut, Box *pBox, int32
   // Copy for co64 box.
   index_copy ( fsIn, fsOut, pBox, true, iDelta );
 }
-

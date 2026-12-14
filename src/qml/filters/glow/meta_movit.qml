@@ -4,11 +4,12 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("Glow")
-    keywords: qsTr('shine blur', 'search keywords for the Glow video filter') + ' glow #gpu'
+    keywords: qsTr('shine blur', 'search keywords for the Glow video filter') + ' glow #gpu #10bit'
     mlt_service: "movit.glow"
     needsGPU: true
     qml: "ui_movit.qml"
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/glow-video-filter/12849/1'
 
     keyframes {
         allowAnimateIn: true

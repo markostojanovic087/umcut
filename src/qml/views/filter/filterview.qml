@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -27,6 +27,7 @@ Rectangle {
 
     signal currentFilterRequested(int attachedIndex)
     signal copyFilterRequested
+    signal addonFilterMetadataHelpRequested(string service)
 
     function clearCurrentFilter() {
         if (filterConfig.item) {
@@ -36,10 +37,14 @@ Rectangle {
         filterConfig.source = "";
     }
 
-    function setCurrentFilter(index) {
-        clearCurrentFilter();
+    function setCurrentFilterIndex(index) {
         attachedFilters.setCurrentFilter(index);
         selectedIndex = index;
+    }
+
+    function setCurrentFilter(index) {
+        clearCurrentFilter();
+        setCurrentFilterIndex(index);
         filterConfig.source = metadata ? metadata.qmlFilePath : "";
     }
 
@@ -111,6 +116,7 @@ Rectangle {
 
         color: activePalette.highlight
         visible: attachedfiltersmodel.producerTitle != ""
+        radius: 12
 
         anchors {
             top: parent.top
@@ -131,6 +137,8 @@ Rectangle {
         color: activePalette.highlightedText
         font.bold: true
         horizontalAlignment: Text.AlignHCenter
+        topPadding: 4
+        bottomPadding: 3
 
         anchors {
             top: parent.top
@@ -159,7 +167,7 @@ Rectangle {
         AttachedFilters {
             id: attachedFilters
 
-            property int minimumWidth: application.OS === 'Windows' ? 350 : 250
+            property int minimumWidth: 250
 
             Layout.columnSpan: parent.columns
             Layout.fillWidth: true
@@ -190,7 +198,7 @@ Rectangle {
             }
 
             Shotcut.HoverTip {
-                text: qsTr('Add a filter')
+                text: qsTr('Add a filter') + application.actionFirstShortcut('filtersAddFilterAction')
             }
         }
 
@@ -207,7 +215,7 @@ Rectangle {
             }
 
             Shotcut.HoverTip {
-                text: qsTr('Remove selected filter')
+                text: qsTr('Remove selected filter') + application.actionFirstShortcut('filtersRemoveFilterAction')
             }
         }
 
@@ -229,7 +237,7 @@ Rectangle {
             onClicked: root.copyFilterRequested()
 
             Shotcut.HoverTip {
-                text: qsTr('Copy filters')
+                text: qsTr('Copy filters') + application.actionFirstShortcut('filtersCopyFiltersAction')
             }
         }
 
@@ -244,7 +252,7 @@ Rectangle {
             onClicked: attachedfiltersmodel.pasteFilters()
 
             Shotcut.HoverTip {
-                text: qsTr('Paste filters')
+                text: qsTr('Paste filters') + application.actionFirstShortcut('filtersPasteFiltersAction')
             }
         }
 
@@ -274,11 +282,16 @@ Rectangle {
             id: moveUpButton
 
             implicitWidth: height
-            enabled: attachedFilters.selectedCanMoveUp
+            enabled: attachedFilters.selectedCanMoveUp && !attachedfiltersmodel.isTrackVolumeFilter(selectedIndex)
             opacity: enabled ? 1 : 0.5
             icon.name: 'lift'
             icon.source: 'qrc:///icons/oxygen/32x32/actions/lift.png'
-            onClicked: attachedfiltersmodel.move(selectedIndex, --selectedIndex)
+            onClicked: {
+                const newIndex = selectedIndex - 1;
+                attachedfiltersmodel.move(selectedIndex, newIndex);
+                selectedIndex = newIndex;
+                root.currentFilterRequested(newIndex);
+            }
 
             Shotcut.HoverTip {
                 text: qsTr('Move filter up')
@@ -289,11 +302,16 @@ Rectangle {
             id: moveDownButton
 
             implicitWidth: height
-            enabled: attachedFilters.selectedCanMoveDown
+            enabled: attachedFilters.selectedCanMoveDown && !attachedfiltersmodel.isTrackVolumeFilter(selectedIndex)
             opacity: enabled ? 1 : 0.5
             icon.name: 'overwrite'
             icon.source: 'qrc:///icons/oxygen/32x32/actions/overwrite.png'
-            onClicked: attachedfiltersmodel.move(selectedIndex, ++selectedIndex)
+            onClicked: {
+                const newIndex = selectedIndex + 1;
+                attachedfiltersmodel.move(selectedIndex, newIndex);
+                selectedIndex = newIndex;
+                root.currentFilterRequested(newIndex);
+            }
 
             Shotcut.HoverTip {
                 text: qsTr('Move filter down')
@@ -342,7 +360,8 @@ Rectangle {
         }
 
         clip: true
-        interactive: false
+        interactive: true
+        boundsBehavior: Flickable.StopAtBounds
         anchors.bottomMargin: 16
         anchors.rightMargin: 16
         contentWidth: filterConfig.item ? filterConfig.item.width + 16 : 0
@@ -399,6 +418,16 @@ Rectangle {
 
     CopyFiltersDialog {
         id: copyFiltersDialog
+    }
+
+    Connections {
+        ignoreUnknownSignals: true
+
+        function onMetadataHelpRequested(service) {
+            root.addonFilterMetadataHelpRequested(service);
+        }
+
+        target: filterConfig.item
     }
 
     Connections {

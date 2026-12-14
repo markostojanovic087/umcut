@@ -4,11 +4,12 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("Saturation")
-    keywords: qsTr('color desaturate grayscale chroma', 'search keywords for the Saturation video filter') + ' saturation #gpu'
+    keywords: qsTr('color desaturate grayscale chroma', 'search keywords for the Saturation video filter') + ' saturation #gpu #10bit #color'
     mlt_service: "movit.saturation"
     needsGPU: true
     qml: "ui_movit.qml"
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/saturation/12878/1'
 
     keyframes {
         allowAnimateIn: true

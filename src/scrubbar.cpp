@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2024 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,12 +18,13 @@
 #include "scrubbar.h"
 
 #include "mltcontroller.h"
+#include "qmltypes/qmlapplication.h"
 #include "settings.h"
 
 #include <QToolTip>
 #include <QtWidgets>
 
-static const int selectionSize = 14; /// the height of the top bar
+static constexpr int selectionSize = 14; /// the height of the top bar
 #ifndef CLAMP
 #define CLAMP(x, min, max) (((x) < (min)) ? (min) : ((x) > (max)) ? (max) : (x))
 #endif
@@ -44,19 +45,22 @@ ScrubBar::ScrubBar(QWidget *parent)
 {
     setMouseTracking(true);
     setMinimumHeight(fontMetrics().height() + selectionSize);
+    setWhatsThis("https://forum.shotcut.org/t/trimming-clips/49216/1");
 }
 
 void ScrubBar::setScale(int maximum)
 {
     if (!m_timecodeWidth) {
-        const int fontSize = font().pointSize()
-                             - (font().pointSize() > 10 ? 2 : (font().pointSize() > 8 ? 1 : 0));
-        setFont(QFont(font().family(), fontSize * devicePixelRatioF()));
-        m_timecodeWidth = fontMetrics().horizontalAdvance("00:00:00:00") / devicePixelRatioF();
+        auto font = QWidget::font();
+        const int fontSize = font.pointSize()
+                             - (font.pointSize() > 10 ? 2 : (font.pointSize() > 8 ? 1 : 0));
+        font.setPointSizeF(devicePixelRatioF() * fontSize);
+        setFont(font);
+        m_timecodeWidth = QFontMetrics(font).horizontalAdvance("00:00:00:00") / devicePixelRatioF();
     }
     m_max = maximum;
     /// m_scale is the pixels per frame ratio
-    m_scale = (double) (width() - 2 * m_margin) / (double) maximum;
+    m_scale = m_max > 0 ? (double) (width() - 2 * m_margin) / (double) m_max : -1;
     if (m_scale == 0)
         m_scale = -1;
     m_secondsPerTick = qMax(qRound(double(m_timecodeWidth * 1.8) / m_scale / m_fps), 1);
@@ -208,21 +212,36 @@ void ScrubBar::paintEvent(QPaintEvent *e)
     if (!isEnabled())
         return;
 
-    // draw pointer
-    QPolygon pa(3);
-    const int x = selectionSize / 2 - 1;
-    int head = m_margin + m_cursorPosition;
-    pa.setPoints(3, head - x - 1, 0, head + x, 0, head, x);
-    p.setBrush(palette().text().color());
+    // Snap the playhead to device pixels so fractional scaling does not
+    // crawl the triangle edge or change the shaft width. The shaft is one
+    // logical pixel, rounded up to whole device pixels.
+    const qreal ratio = devicePixelRatioF();
+    const QColor playheadColor = QmlApplication::playheadColor();
+    p.setRenderHint(QPainter::Antialiasing, false);
     p.setPen(Qt::NoPen);
-    p.drawPolygon(pa);
-    p.setPen(pen);
+    p.setBrush(playheadColor);
+    const int origin = qRound((m_margin + m_cursorPosition) * ratio);
+    // Equal device-pixel run and height on both sides.
+    // An even shaft is centered on a pixel boundary, so the triangle is even too.
+    const int shaftWidth = qMax(1, qCeil(ratio));
+    const int span = qMax(1, qRound((selectionSize / 2.0 - 1.0) * ratio));
+    const bool evenWidth = shaftWidth % 2 == 0;
+    for (int y = 0; y <= span; ++y) {
+        const int half = span - y;
+        const int width = evenWidth ? half * 2 : half * 2 + 1;
+        if (width < 1)
+            continue;
+        const int left = origin - half;
+        p.fillRect(QRectF(left / ratio, y / ratio, width / ratio, 1.0 / ratio), playheadColor);
+    }
     if (m_head >= 0) {
-        head = m_margin + m_head * m_scale;
-        p.drawLine(head, 0, head, height() - 1);
+        const int shaftLogical = m_margin + static_cast<int>(m_head * m_scale);
+        const int shaft = qRound(shaftLogical * ratio) - shaftWidth / 2;
+        p.fillRect(QRectF(shaft / ratio, 0, shaftWidth / ratio, height()), playheadColor);
     }
 
     // draw in point
+    QPolygon pa(3);
     if (m_in > -1) {
         const int in = m_margin + m_in * m_scale;
         pa.setPoints(3,
@@ -300,7 +319,7 @@ void ScrubBar::updatePixmap()
     if (m_in > -1 && m_out > m_in) {
         const int in = m_in * m_scale * ratio;
         const int out = m_out * m_scale * ratio;
-        p.fillRect(l_margin + in, 0, out - in, l_selectionSize, Qt::red);
+        p.fillRect(l_margin + in, 0, out - in, l_selectionSize, QmlApplication::playheadColor());
         p.fillRect(l_margin + in + (2 + ratio),
                    ratio, // 2 for the in point line
                    out - in - 2 * (2 + ratio) - qFloor(0.5 * ratio),
@@ -350,7 +369,9 @@ void ScrubBar::updatePixmap()
     if (m_in < 0 && m_out < 0) {
         int i = 1;
         foreach (int pos, m_markers) {
-            int x = l_margin + pos * m_scale * ratio;
+            const int x = l_margin + pos * m_scale * ratio;
+            if (x < 0)
+                continue;
             QString s = QString::number(i++);
             int markerWidth = fontMetrics().horizontalAdvance(s) * 1.5;
             p.fillRect(x, 0, 1, l_height, palette().highlight().color());

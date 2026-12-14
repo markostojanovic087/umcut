@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2024 Meltytech, LLC
+ * Copyright (c) 2021-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -50,12 +50,48 @@ static void propertiesToMarker(Mlt::Properties *properties,
                                Markers::Marker &marker,
                                Mlt::Producer *producer)
 {
-    marker.text = QString::fromUtf8(properties->get("text"));
-    marker.start = producer->time_to_frames(properties->get("start"));
-    marker.end = producer->time_to_frames(properties->get("end"));
-    mlt_color color = properties->get_color("color");
-    marker.color = QColor::fromRgb(color.r, color.g, color.b, 0xFF);
+    if (properties && properties->is_valid()) {
+        marker.text = QString::fromUtf8(properties->get("text"));
+        marker.start = producer->time_to_frames(properties->get("start"));
+        marker.end = producer->time_to_frames(properties->get("end"));
+        mlt_color color = properties->get_color("color");
+        marker.color = QColor::fromRgb(color.r, color.g, color.b, 0xFF);
+    }
 }
+
+/*!
+    \qmltype MarkersModel
+    \inqmlmodule org.shotcut.qml
+    \brief A model of timeline markers (cue points with optional range spans and colors).
+
+    \c MarkersModel is available as the \c markers context property in the Timeline dock.
+    Each row represents one marker.
+
+    \section2 Roles
+
+    \table
+    \header \li Role name \li Description
+    \row \li \c text \li Marker label text
+    \row \li \c start \li Start position in frames
+    \row \li \c end \li End position in frames (\c == \c start for point markers)
+    \row \li \c color \li Marker color (\c color type)
+    \endtable
+*/
+
+/*!
+    \qmlsignal MarkersModel::rangesChanged()
+    \brief Emitted when any marker's start/end range changes.
+*/
+
+/*!
+    \qmlsignal MarkersModel::modified()
+    \brief Emitted whenever any marker is added, removed, or edited.
+*/
+
+/*!
+    \qmlsignal MarkersModel::recentColorsChanged()
+    \brief Emitted when the recent-colors list is updated.
+*/
 
 MarkersModel::MarkersModel(QObject *parent)
     : QAbstractItemModel(parent)
@@ -69,7 +105,7 @@ void MarkersModel::load(Mlt::Producer *producer)
     beginResetModel();
     m_producer = producer;
     m_keys.clear();
-    if (m_producer) {
+    if (m_producer && m_producer->is_valid()) {
         Mlt::Properties *markerList = m_producer->get_props(kShotcutMarkersProperty);
         if (markerList && markerList->is_valid()) {
             int count = markerList->count();
@@ -104,6 +140,11 @@ Markers::Marker MarkersModel::getMarker(int markerIndex)
     return retMarker;
 }
 
+/*!
+    \qmlmethod void MarkersModel::remove(int markerIndex)
+    \brief Removes the marker at \a markerIndex.
+*/
+
 void MarkersModel::remove(int markerIndex)
 {
     Mlt::Properties *markerProperties = getMarkerProperties(markerIndex);
@@ -121,7 +162,7 @@ void MarkersModel::remove(int markerIndex)
 
 void MarkersModel::doRemove(int markerIndex)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -154,7 +195,7 @@ void MarkersModel::doRemove(int markerIndex)
 
 void MarkersModel::doInsert(int markerIndex, const Markers::Marker &marker)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -195,7 +236,7 @@ void MarkersModel::doInsert(int markerIndex, const Markers::Marker &marker)
 
 void MarkersModel::append(const Markers::Marker &marker)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -205,7 +246,7 @@ void MarkersModel::append(const Markers::Marker &marker)
 
 void MarkersModel::doAppend(const Markers::Marker &marker)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -286,7 +327,7 @@ void MarkersModel::doUpdate(int markerIndex, const Markers::Marker &marker)
 
 void MarkersModel::doClear()
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -301,7 +342,7 @@ void MarkersModel::doClear()
 
 void MarkersModel::doReplace(QList<Markers::Marker> &markers)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -326,7 +367,7 @@ void MarkersModel::doReplace(QList<Markers::Marker> &markers)
 
 void MarkersModel::doShift(int shiftPosition, int shiftAmount)
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -365,6 +406,12 @@ void MarkersModel::doShift(int shiftPosition, int shiftAmount)
     }
 }
 
+/*!
+    \qmlmethod void MarkersModel::move(int markerIndex, int start, int end)
+    \brief Moves the marker at \a markerIndex so it spans \a start to \a end (in frames).
+    For a point marker set \a end equal to \a start.
+*/
+
 void MarkersModel::move(int markerIndex, int start, int end)
 {
     Mlt::Properties *markerProperties = getMarkerProperties(markerIndex);
@@ -384,6 +431,11 @@ void MarkersModel::move(int markerIndex, int start, int end)
     MAIN.undoStack()->push(command);
 }
 
+/*!
+    \qmlmethod void MarkersModel::setColor(int markerIndex, color color)
+    \brief Sets the display \a color of the marker at \a markerIndex.
+*/
+
 void MarkersModel::setColor(int markerIndex, const QColor &color)
 {
     Mlt::Properties *markerProperties = getMarkerProperties(markerIndex);
@@ -402,9 +454,14 @@ void MarkersModel::setColor(int markerIndex, const QColor &color)
     MAIN.undoStack()->push(command);
 }
 
+/*!
+    \qmlmethod void MarkersModel::clear()
+    \brief Removes all markers from the timeline.
+*/
+
 void MarkersModel::clear()
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return;
     }
@@ -433,7 +490,7 @@ void MarkersModel::clear()
 
 int MarkersModel::markerCount() const
 {
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         return 0;
     }
     return m_keys.count();
@@ -462,6 +519,11 @@ int MarkersModel::uniqueKey() const
 
 int MarkersModel::markerIndexForPosition(int position)
 {
+    if (!m_producer || !m_producer->is_valid()) {
+        LOG_ERROR() << "No producer";
+        return -1;
+    }
+
     QScopedPointer<Mlt::Properties> markerList(m_producer->get_props(kShotcutMarkersProperty));
     if (markerList && markerList->is_valid()) {
         for (const auto i : std::as_const(m_keys)) {
@@ -479,6 +541,11 @@ int MarkersModel::markerIndexForPosition(int position)
 
 int MarkersModel::markerIndexForRange(int start, int end)
 {
+    if (!m_producer || !m_producer->is_valid()) {
+        LOG_ERROR() << "No producer";
+        return -1;
+    }
+
     QScopedPointer<Mlt::Properties> markerList(m_producer->get_props(kShotcutMarkersProperty));
     if (markerList && markerList->is_valid()) {
         for (const auto i : std::as_const(m_keys)) {
@@ -496,6 +563,11 @@ int MarkersModel::markerIndexForRange(int start, int end)
 
 int MarkersModel::rangeMarkerIndexForPosition(int position)
 {
+    if (!m_producer || !m_producer->is_valid()) {
+        LOG_ERROR() << "No producer";
+        return -1;
+    }
+
     QScopedPointer<Mlt::Properties> markerList(m_producer->get_props(kShotcutMarkersProperty));
     if (markerList && markerList->is_valid()) {
         for (const auto i : std::as_const(m_keys)) {
@@ -512,10 +584,16 @@ int MarkersModel::rangeMarkerIndexForPosition(int position)
     return -1;
 }
 
+/*!
+    \qmlmethod int MarkersModel::nextMarkerPosition(int position)
+    \brief Returns the start frame of the nearest marker after \a position,
+    or \c -1 if no marker exists after that position.
+*/
+
 int MarkersModel::nextMarkerPosition(int position)
 {
     int nextPosition = -1;
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return nextPosition;
     }
@@ -541,10 +619,16 @@ int MarkersModel::nextMarkerPosition(int position)
     return nextPosition;
 }
 
+/*!
+    \qmlmethod int MarkersModel::prevMarkerPosition(int position)
+    \brief Returns the start frame of the nearest marker before time \a position,
+    or \c -1 if no marker exists before that position.
+*/
+
 int MarkersModel::prevMarkerPosition(int position)
 {
     int prevPosition = -1;
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return prevPosition;
     }
@@ -578,6 +662,8 @@ QModelIndex MarkersModel::modelIndexForRow(int row)
 QMap<int, QString> MarkersModel::ranges()
 {
     QMap<int, QString> result;
+    if (!m_producer || !m_producer->is_valid())
+        return result;
     QScopedPointer<Mlt::Properties> markerList(m_producer->get_props(kShotcutMarkersProperty));
     if (markerList && markerList->is_valid()) {
         for (const auto i : std::as_const(m_keys)) {
@@ -594,6 +680,11 @@ QMap<int, QString> MarkersModel::ranges()
     }
     return result;
 }
+
+/*!
+    \qmlproperty list<string> MarkersModel::recentColors
+    \brief The list of recently used marker color strings, most-recent first.
+*/
 
 QStringList MarkersModel::recentColors()
 {
@@ -634,7 +725,7 @@ QList<QColor> MarkersModel::allColors() const
 Mlt::Properties *MarkersModel::getMarkerProperties(int markerIndex)
 {
     Mlt::Properties *markerProperties = nullptr;
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_ERROR() << "No producer";
         return markerProperties;
     }
@@ -693,7 +784,7 @@ QVariant MarkersModel::data(const QModelIndex &index, int role) const
         return result;
     }
 
-    if (!m_producer) {
+    if (!m_producer || !m_producer->is_valid()) {
         LOG_DEBUG() << "No Producer: " << index.row() << index.column() << role;
         return result;
     }
@@ -737,7 +828,7 @@ QVariant MarkersModel::data(const QModelIndex &index, int role) const
             break;
         case COLUMN_DURATION:
             result = QString(
-                m_producer->frames_to_time(marker.end - marker.start + 1, Settings.timeFormat()));
+                m_producer->frames_to_time(marker.end - marker.start, Settings.timeFormat()));
             break;
         default:
             LOG_ERROR() << "Invalid Column" << index.column() << role;

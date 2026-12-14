@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,6 +18,7 @@
 #include "mltcontroller.h"
 
 #include "Logger.h"
+#include "controllers/addonqmlgenerator.h"
 #include "controllers/filtercontroller.h"
 #include "mainwindow.h"
 #include "proxymanager.h"
@@ -25,6 +26,8 @@
 #include "settings.h"
 #include "shotcut_mlt_properties.h"
 #include "util.h"
+#include "videowidget.h"
+#include "vulkanpreview.h"
 #if defined(Q_OS_WIN)
 #include "widgets/d3dvideowidget.h"
 #include "widgets/openglvideowidget.h"
@@ -36,6 +39,7 @@
 
 #include <Mlt.h>
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QMetaType>
 #include <QPalette>
@@ -45,6 +49,7 @@
 #include <QThreadPool>
 #include <QUuid>
 #include <QWidget>
+#include <QtGlobal>
 
 #include <clocale>
 #include <cmath>
@@ -52,10 +57,10 @@
 
 namespace Mlt {
 
-static const int kThumbnailOutSeekFactor = 5;
+static constexpr int kThumbnailOutSeekFactor = 5;
 static Controller *instance = nullptr;
 const QString XmlMimeType("application/vnd.mlt+xml");
-static const char *kMltXmlPropertyName = "string";
+static constexpr char kMltXmlPropertyName[] = "string";
 
 Controller::Controller()
     : m_profile(kDefaultMltProfile)
@@ -63,8 +68,39 @@ Controller::Controller()
     , m_blockRefresh(false)
 {
     LOG_DEBUG() << "begin";
-    ::qputenv("MLT_REPOSITORY_DENY", "libmltqt:libmltglaxnimate");
+    if (!qEnvironmentVariableIsSet("MLT_REPOSITORY_DENY")) {
+        setSafeMode();
+    }
+    const QString cachePath
+        = QDir(Settings.appDataLocation()).filePath(QStringLiteral("placebo_shader_cache.bin"));
+    ::qputenv("MLT_PLACEBO_CACHE_PATH", QFile::encodeName(cachePath));
+#if defined(Q_OS_MAC)
+    // The Vulkan loader needs this to find MoltenVK.
+    if (!::qEnvironmentVariableIsSet("VK_DRIVER_FILES")) {
+        const QString jsonPath = QDir::cleanPath(
+            QCoreApplication::applicationDirPath()
+            + QStringLiteral("/../Resources/vulkan/icd.d/MoltenVK_icd.json"));
+        if (QFile::exists(jsonPath))
+            ::qputenv("VK_DRIVER_FILES", QFile::encodeName(jsonPath));
+    }
+#endif
     m_repo = Mlt::Factory::init();
+    m_processingMode = Settings.processingMode();
+    if (Settings.isVulkan()) {
+        // init_gpu() publishes placebo.vulkan only when this is already vulkan.
+        // The player is constructed before readPlayerSettings() would set it, and
+        // a D3D11 GPU created first cannot be shared with the decoder.
+        // MoltenVK has no video decode queue. Requesting vulkan here makes the
+        // decoder fall back to software. macOS keeps VideoToolbox and uploads
+        // that picture onto the Vulkan device.
+#if defined(USE_VULKAN_DECODE) && !defined(Q_OS_MAC)
+        if (Settings.playerPreviewHardwareDecoder()
+            && !qEnvironmentVariableIsSet("MLT_AVFORMAT_HWACCEL"))
+            ::qputenv("MLT_AVFORMAT_HWACCEL", "vulkan");
+#endif
+        // Allocate GPU and publish it
+        Filter(m_profile, "placebo.render");
+    }
     resetLocale();
     initFiltersClipboard();
     updateAvformatCaching(0);
@@ -76,16 +112,21 @@ Controller &Controller::singleton(QObject *parent)
     if (!instance) {
         qRegisterMetaType<Mlt::Frame>("Mlt::Frame");
         qRegisterMetaType<SharedFrame>("SharedFrame");
+        // LinearVulkan forces playerOldVideoOutput() off so it uses VideoWidget.
+        if (Settings.playerOldVideoOutput()) {
 #if defined(Q_OS_WIN)
-        if (QSGRendererInterface::Direct3D11 == QQuickWindow::graphicsApi())
-            instance = new D3DVideoWidget(parent);
-        else
-            instance = new OpenGLVideoWidget(parent);
+            if (QSGRendererInterface::Direct3D11 == QQuickWindow::graphicsApi())
+                instance = new D3DVideoWidget(parent);
+            else
+                instance = new OpenGLVideoWidget(parent);
 #elif defined(Q_OS_MAC)
-        instance = new MetalVideoWidget(parent);
+            instance = new MetalVideoWidget(parent);
 #else
-        instance = new OpenGLVideoWidget(parent);
+            instance = new OpenGLVideoWidget(parent);
 #endif
+        } else {
+            instance = new VideoWidget(parent);
+        }
     }
     return *instance;
 }
@@ -95,12 +136,20 @@ Controller::~Controller()
     LOG_DEBUG() << "begin";
     close();
     closeConsumer();
+    savePlaceboCache();
     LOG_DEBUG() << "end";
 }
 
 void Controller::destroy()
 {
     delete instance;
+}
+
+void Controller::savePlaceboCache()
+{
+    Mlt::Properties events(mlt_factory_event_object());
+    if (events.is_valid())
+        events.fire_event("placebo-save-cache");
 }
 
 int Controller::setProducer(Mlt::Producer *producer, bool)
@@ -135,7 +184,7 @@ int Controller::open(const QString &url, const QString &urlToSave, bool skipConv
         // MLT xml producer does URL decoding; so if the URL contains % it must be encoded.
         myUrl = QUrl::toPercentEncoding(url).constData();
     }
-    if (Settings.playerGPU() && !profile().is_explicit())
+    if (Settings.isMovit() && !profile().is_explicit())
         // Prevent loading normalizing filters, which might be Movit ones that
         // may not have a proper OpenGL context when requesting a sample frame.
         newProducer = new Mlt::Producer(profile(), "abnormal", myUrl.toUtf8().constData());
@@ -156,12 +205,22 @@ int Controller::open(const QString &url, const QString &urlToSave, bool skipConv
             if (!channels)
                 channels = 2;
             m_audioChannels = channels;
+            // Load the processing mode
+            QString mode = newProducer->get(kShotcutProjectProcessingMode);
+            if (!mode.isEmpty()) {
+                m_processingMode = Settings.processingModeId(mode);
+            }
         }
         if (Util::isFpsDifferent(profile().fps(), fps)
-            || (Settings.playerGPU() && !profile().is_explicit())) {
+            || (Settings.isMovit() && !profile().is_explicit())) {
             // Reload with correct FPS or with Movit normalizing filters attached.
             delete newProducer;
             newProducer = new Mlt::Producer(profile(), myUrl.toUtf8().constData());
+        }
+        // Must run before setProducer/reconfigure so DeckLink starts with the
+        // project's transfer, not the startup video mode.
+        if (newProducer->is_valid() && newProducer->property_exists(kShotcutColorTransfer)) {
+            setColorTrc(QString::fromLatin1(newProducer->get(kShotcutColorTransfer)));
         }
         if (m_url.isEmpty() && isProjectProducer(newProducer)) {
             m_url = urlToSave;
@@ -194,8 +253,19 @@ bool Controller::openXML(const QString &filename)
 
 void Controller::close()
 {
+    // pauseOnClose() is false while the displayed frame belongs to the
+    // producer about to be dropped. Stopping joins get_image. pause() would
+    // start the consumer again on that producer.
+    const bool holdConsumer = !pauseOnClose();
+    if (holdConsumer && m_consumer && !m_consumer->is_stopped())
+        m_consumer->stop();
     if (m_profile.is_explicit()) {
-        pause();
+        if (holdConsumer && m_consumer && m_consumer->is_stopped()) {
+            if (m_producer && !isPaused())
+                m_producer->set_speed(0);
+        } else {
+            pause();
+        }
     } else if (m_consumer && !m_consumer->is_stopped()) {
         m_consumer->stop();
     }
@@ -482,6 +552,8 @@ bool Controller::saveXML(const QString &filename,
         QString root = withRelativePaths ? QDir::fromNativeSeparators(fi.absolutePath()) : "";
         s.set(kShotcutProjectAudioChannels, m_audioChannels);
         s.set(kShotcutProjectFolder, m_projectFolder.isEmpty() ? 0 : 1);
+        s.set(kShotcutProjectProcessingMode,
+              Settings.processingModeStr(Settings.processingMode()).toUtf8().constData());
         if (!projectNote.isEmpty()) {
             s.set(kShotcutProjectNote, projectNote.toUtf8().constData());
         } else {
@@ -497,8 +569,8 @@ bool Controller::saveXML(const QString &filename,
         c.set("title",
               QStringLiteral("Shotcut version ").append(SHOTCUT_VERSION).toUtf8().constData());
 
-        // Save the consumer of this service so it can be restored.
-        auto saveConsumer = mlt_service_consumer(s.consumer()->get_service());
+        // Consumer of s, not of s.consumer() — that extra hop rewires tracks.
+        auto saveConsumer = mlt_service_consumer(s.get_service());
         c.connect(s);
         c.start();
         if (ignore)
@@ -548,8 +620,8 @@ QString Controller::XML(Service *service, bool withProfile, bool withMetadata)
     if (!s.is_valid())
         return QString();
 
-    // Save the consumer of this service so it can be restored.
-    auto saveConsumer = mlt_service_consumer(s.consumer()->get_service());
+    // Consumer of s, not of s.consumer() — that extra hop rewires tracks.
+    auto saveConsumer = mlt_service_consumer(s.get_service());
     int ignore = s.get_int("ignore_points");
     if (ignore)
         s.set("ignore_points", 0);
@@ -600,7 +672,14 @@ void Controller::setProfile(const QString &profile_name)
         m_profile.set_display_aspect(tmp.display_aspect_num(), tmp.display_aspect_den());
         m_profile.set_width(Util::coerceMultiple(tmp.width()));
         m_profile.set_explicit(true);
+        // Load color_trc from the profile file (custom profiles store it as an extra property).
+        // For built-in profile names (not file paths), load() will find no such file and
+        // color_trc will remain empty, which is correct for SDR built-in profiles.
+        Mlt::Properties profileProps;
+        profileProps.load(profile_name.toUtf8().constData());
+        setColorTrc(profileProps.get(kShotcutColorTransfer));
     } else {
+        m_colorTrc.clear();
         m_profile.set_explicit(false);
         if (isClosedClip()) {
             // Use a default profile with the dummy hidden color producer.
@@ -625,8 +704,64 @@ void Controller::setAudioChannels(int audioChannels)
     LOG_DEBUG() << audioChannels;
     if (audioChannels != m_audioChannels) {
         m_audioChannels = audioChannels;
-        restart();
+        consumerChanged();
     }
+}
+
+void Controller::setProcessingMode(ShotcutSettings::ProcessingMode mode)
+{
+    if (m_processingMode != mode) {
+        m_processingMode = mode;
+        consumerChanged();
+    }
+}
+
+QString Controller::colorTrc() const
+{
+    if (!m_colorTrc.isEmpty())
+        return m_colorTrc;
+    // Automatic mode: read the numeric transfer characteristics from the producer's selected
+    // video stream metadata and map to the string values VideoWidget supports.
+    // Numeric values are FFmpeg's AVColorTransferCharacteristic enum (same as H.273):
+    //   16 = SMPTE ST2084 (PQ), 18 = ARIB B67 (HLG).
+    if (m_producer && m_producer->is_valid()) {
+        if (m_producer->property_exists(kShotcutColorTransfer)) {
+            return QString::fromLatin1(m_producer->get(kShotcutColorTransfer));
+        } else {
+            const int n = m_producer->get_int("meta.media.nb_streams");
+            const int videoStreamIndex = m_producer->get_int(kVideoIndexProperty);
+            int videoCount = 0;
+            for (int i = 0; i < n; ++i) {
+                QString typeKey = QStringLiteral("meta.media.%1.stream.type").arg(i);
+                if (!::qstrcmp(m_producer->get(typeKey.toLatin1().constData()), "video")) {
+                    if (videoCount == videoStreamIndex) {
+                        QString trcKey = QStringLiteral("meta.media.%1.codec.color_trc").arg(i);
+                        const int trc = m_producer->get_int(trcKey.toLatin1().constData());
+                        if (trc == 16)
+                            return QStringLiteral("smpte2084"); // PQ
+                        if (trc == 18)
+                            return QStringLiteral("arib-std-b67"); // HLG
+                        return QString();                          // SDR or unsupported TRC
+                    }
+                    ++videoCount;
+                }
+            }
+        }
+    }
+    return QString();
+}
+
+void Controller::setColorTrc(const QString &trc)
+{
+    m_colorTrc = trc.isEmpty() ? QStringLiteral("sdr") : trc;
+    if (m_producer && m_producer->is_valid())
+        m_producer->set(kShotcutColorTransfer, m_colorTrc.toLatin1().constData());
+}
+
+bool Controller::isHDR() const
+{
+    const auto trc = colorTrc();
+    return !trc.isEmpty() && trc != QStringLiteral("sdr");
 }
 
 QString Controller::resource() const
@@ -875,7 +1010,7 @@ void Controller::fixLengthProperties(Service &service)
     parser.start(service);
 }
 
-void Controller::restart(const QString &xml)
+void Controller::reload(const QString &xml)
 {
     if (!m_consumer || !m_consumer->is_valid() || !m_producer || !m_producer->is_valid())
         return;
@@ -908,7 +1043,10 @@ QImage Controller::image(Mlt::Frame *frame, int width, int height)
         }
         mlt_image_format format = mlt_image_rgba;
         const uchar *image = frame->get_image(format, width, height);
-        if (image) {
+        // Conversion from mlt_image_vulkan fails without changing the pointer.
+        // Copying that struct as pixels crashes. A thumbnail is not worth a
+        // GPU download on this thread.
+        if (image && format == mlt_image_rgba) {
             QImage temp(width, height, QImage::Format_ARGB32);
             memcpy(temp.scanLine(0), image, size_t(width * height * 4));
             result = temp.rgbSwapped();
@@ -964,17 +1102,20 @@ bool Controller::isAudioFilter(const QString &name)
 int Controller::realTime() const
 {
     int realtime = 1;
-    if (!Settings.playerRealtime()) {
-        if (Settings.playerGPU()) {
+#if QT_POINTER_SIZE == 4
+    // Limit to 1 rendering thread on 32-bit process to reduce memory usage.
+    int threadCount = 1;
+#else
+    int threadCount = QThread::idealThreadCount();
+#endif
+    threadCount = threadCount > 2 ? qMin(threadCount - 1, 3) : 1;
+
+    if (Settings.isVulkan()) {
+        realtime = Settings.playerRealtime() ? qMin(threadCount, 2) : -qMin(threadCount, 3);
+    } else if (!Settings.playerRealtime()) {
+        if (Settings.isMovit()) {
             return -1;
         }
-#if QT_POINTER_SIZE == 4
-        // Limit to 1 rendering thread on 32-bit process to reduce memory usage.
-        int threadCount = 1;
-#else
-        int threadCount = QThread::idealThreadCount();
-#endif
-        threadCount = threadCount > 2 ? qMin(threadCount - 1, 4) : 1;
         realtime = -threadCount;
     }
     return realtime;
@@ -1044,7 +1185,7 @@ Producer *Controller::setupNewProducer(Producer *newProducer) const
             int i = 0;
             QScopedPointer<Mlt::Filter> filter(newProducer->filter(i));
             while (filter && filter->is_valid()) {
-                if (!filter->get_int("_loader") && !filter->get_int(kShotcutHiddenProperty)) {
+                if (Util::isUserFilter(filter.data())) {
                     newProducer->detach(*filter);
                     chain->Service::attach(*filter);
                 } else {
@@ -1078,26 +1219,76 @@ QUuid Controller::ensureHasUuid(Mlt::Properties &properties) const
     return newUid;
 }
 
+bool Controller::isVulkanFilter(const QString &service)
+{
+    return AddOnQmlGenerator::isVulkanService(service);
+}
+
+bool Controller::isGpuFilter(const QString &service)
+{
+    return service.startsWith(QLatin1String("movit.")) || service.startsWith(QLatin1String("glsl."))
+           || isVulkanFilter(service);
+}
+
+const char *Controller::lumaTransitionService()
+{
+    if (Settings.isVulkan())
+        return "placebo.luma_mix";
+    return Settings.isMovit() ? "movit.luma_mix" : "luma";
+}
+
 static int indexOfFirstNonGpu(Producer &toProducer)
 {
     for (int i = 0; i < toProducer.filter_count(); i++) {
         QScopedPointer<Mlt::Filter> filter(toProducer.filter(i));
-        if (filter && filter->is_valid() && !filter->get_int("_loader")
-            && !filter->get_int(kShotcutHiddenProperty) && filter->get("mlt_service")) {
-            if (!QString::fromLatin1(filter->get("mlt_service")).startsWith("movit."))
+        if (Util::isUserFilter(filter.data()) && filter->get("mlt_service")) {
+            if (!Controller::isGpuFilter(QString::fromLatin1(filter->get("mlt_service"))))
                 return i;
         }
     }
     Mlt::Chain toChain(toProducer);
     for (int i = 0; i < toChain.link_count(); i++) {
         QScopedPointer<Mlt::Link> link(toChain.link(i));
-        if (link && link->is_valid() && !link->get_int("_loader")
-            && !link->get_int(kShotcutHiddenProperty) && link->get("mlt_service")) {
-            if (!QString::fromLatin1(link->get("mlt_service")).startsWith("movit."))
+        if (Util::isUserLink(link.data()) && link->get("mlt_service")) {
+            if (!Controller::isGpuFilter(QString::fromLatin1(link->get("mlt_service"))))
                 return i;
         }
     }
     return -1;
+}
+
+static int firstPostUserFilterIndex(Producer &producer)
+{
+    for (int i = 0; i < producer.filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(producer.filter(i));
+        if (Util::isPostUserFilter(filter.data()))
+            return i;
+    }
+    return producer.filter_count();
+}
+
+static void moveTrackVolumeFilterToEnd(Producer &producer)
+{
+    int trackVolumeIndex = -1;
+    for (int i = 0; i < producer.filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(producer.filter(i));
+        if (filter && filter->get(kShotcutTrackVolumeProperty)) {
+            trackVolumeIndex = i;
+            break;
+        }
+    }
+    if (trackVolumeIndex < 0)
+        return;
+
+    // Keep track volume immediately before hidden post filters such as the
+    // audio-level meter. Moving onto the post-filter index puts volume after it
+    // when volume currently sits before that meter.
+    const int firstPost = firstPostUserFilterIndex(producer);
+    int target = (trackVolumeIndex < firstPost) ? firstPost - 1 : firstPost;
+    if (target < 0)
+        target = 0;
+    if (trackVolumeIndex != target)
+        producer.move_filter(trackVolumeIndex, target);
 }
 
 void Controller::copyFilters(Producer &fromProducer,
@@ -1111,14 +1302,13 @@ void Controller::copyFilters(Producer &fromProducer,
                                                    : fromProducer.get_out();
     int count = fromProducer.filter_count();
     int filterCount = 0;
-
-    // Get the index of the first non-GPU filter or link in toProducer
+    // Destination index for pasted GPU filters, taken before any of them attach.
     int firstNonGpuService = fromClipboard ? indexOfFirstNonGpu(toProducer) : -1;
 
     for (int i = 0; i < count; i++) {
         QScopedPointer<Mlt::Filter> fromFilter(fromProducer.filter(i));
-        if (fromFilter && fromFilter->is_valid() && !fromFilter->get_int("_loader")
-            && !fromFilter->get_int(kShotcutHiddenProperty) && fromFilter->get("mlt_service")) {
+        if ((Util::isUserFilter(fromFilter.data()) || fromFilter->get(kShotcutTrackVolumeProperty))
+            && fromFilter->get("mlt_service")) {
             filterCount++;
             if (filterIndex >= 0 && filterIndex != (filterCount - 1)) {
                 continue;
@@ -1131,13 +1321,13 @@ void Controller::copyFilters(Producer &fromProducer,
             // Determine if filter can be added
             auto metadata = MAIN.filterController()->metadataForService(fromFilter.data());
             if (metadata) {
-                if (metadata->isClipOnly() && MLT.isTrackProducer(toProducer)) {
+                if (metadata->isClipOnly() && !MLT.isClipProducer(toProducer)) {
                     continue;
                 }
                 if (!metadata->allowMultiple()) {
                     std::unique_ptr<Mlt::Filter> existing(
                         getFilter(metadata->uniqueId(), &toProducer));
-                    if (existing && !existing->get_int("_loader")) {
+                    if (Util::isUserFilter(existing.get())) {
                         continue;
                     }
                 }
@@ -1147,14 +1337,31 @@ void Controller::copyFilters(Producer &fromProducer,
             Mlt::Filter toFilter(MLT.profile(), fromFilter->get("mlt_service"));
             if (toFilter.is_valid()) {
                 toFilter.inherit(*fromFilter);
-                toFilter.clear("disable");
+                toFilter.clear(kShotcutTrackVolumeProperty);
+                if (filterIndex != FILTER_INDEX_ALL)
+                    toFilter.clear("disable");
                 // Force any 2-pass filters to require re-analysis
                 toFilter.clear("results");
                 toProducer.attach(toFilter);
-                if (firstNonGpuService >= 0 && metadata->needsGPU())
-                    toProducer.move_filter(toProducer.filter_count(), firstNonGpuService++);
 
-                if (!fromClipboard) {
+                if (fromClipboard) {
+                    // Retarget while this filter is still last. adjustFilters only
+                    // walks a suffix, and the moves below take it off the end.
+                    adjustFilters(toProducer, toProducer.filter_count() - 1);
+                    int newIndex = toProducer.filter_count() - 1;
+                    if (firstNonGpuService >= 0 && metadata && metadata->needsGPU()) {
+                        toProducer.move_filter(newIndex, firstNonGpuService);
+                        newIndex = firstNonGpuService++;
+                    }
+                    // Keep pasted filters ahead of hidden post filters (track audio
+                    // level) so the filters panel does not bind the new row to one.
+                    const int postIndex = firstPostUserFilterIndex(toProducer);
+                    if (newIndex > postIndex) {
+                        toProducer.move_filter(newIndex, postIndex);
+                        if (firstNonGpuService >= postIndex && firstNonGpuService < newIndex)
+                            ++firstNonGpuService;
+                    }
+                } else {
                     toFilter.set(kFilterInProperty, fromFilter->get_in() - in);
                     if (fromFilter->get_out() != out) {
                         toFilter.set(kFilterOutProperty,
@@ -1173,9 +1380,13 @@ void Controller::copyFilters(Producer &fromProducer,
         for (int i = 0; i < count; i++) {
             QScopedPointer<Mlt::Link> fromLink(fromChain.link(i));
             if (fromLink && fromLink->is_valid() && fromLink->get("mlt_service")
-                && !fromLink->get_int("_loader")) {
+                && Util::isUserLink(fromLink.data())) {
                 filterCount++;
-                if (filterIndex != -1 && filterIndex != (filterCount - 1)) {
+                if (filterIndex >= 0 && filterIndex != (filterCount - 1)) {
+                    continue;
+                }
+                // Today, time filters cannot be disabled, but just in case that changes or other links added
+                if (filterIndex == FILTER_INDEX_ENABLED && fromLink->get_int("disable")) {
                     continue;
                 }
                 Mlt::Link toLink(fromLink->get("mlt_service"));
@@ -1208,14 +1419,31 @@ void Controller::pasteFilters(Mlt::Producer *producer, Producer *fromProducer)
                                     : (m_producer && m_producer->is_valid()) ? m_producer.data()
                                                                              : nullptr;
     if (targetProducer) {
-        int j = targetProducer->filter_count();
         if (fromProducer && fromProducer->is_valid()) {
-            copyFilters(*fromProducer, *targetProducer, true);
+            copyFilters(*fromProducer, *targetProducer, true, FILTER_INDEX_ALL);
         } else if (hasFiltersOnClipboard()) {
-            copyFilters(*m_filtersClipboard, *targetProducer, true);
+            copyFilters(*m_filtersClipboard, *targetProducer, true, FILTER_INDEX_ALL);
         }
-        adjustFilters(*targetProducer, j);
+        moveTrackVolumeFilterToEnd(*targetProducer);
     }
+}
+
+static void promoteSimpleKeyframeProperty(Mlt::Filter &filter,
+                                          QmlMetadata *meta,
+                                          const QString &name)
+{
+    if (!meta || !meta->keyframes() || filter.get_animation(name.toUtf8().constData()))
+        return;
+
+    // Cause a string property to be interpreted as an animated value.
+    const QByteArray key = name.toUtf8();
+    QmlKeyframesParameter *parameter = meta->keyframes()->parameter(name);
+    if (parameter && parameter->isColor())
+        filter.anim_get_color(key.constData(), 0, filter.get_length());
+    else if (parameter && parameter->isRectangle())
+        filter.anim_get_rect(key.constData(), 0, filter.get_length());
+    else
+        filter.anim_get_double(key.constData(), 0, filter.get_length());
 }
 
 void Controller::adjustFilters(Producer &producer, int index)
@@ -1236,10 +1464,10 @@ void Controller::adjustFilters(Producer &producer, int index)
                 // Convert legacy fadeIn filters.
                 filter->set(kShotcutAnimInProperty, filter->get_length());
             } else if (filterName.startsWith("fadeOut") && !filter->get(kShotcutAnimOutProperty)) {
-                // Convert legacy fadeIn filters.
+                // Convert legacy fadeOut filters.
                 filter->set(kShotcutAnimOutProperty, filter->get_length());
             }
-            if (!filter->get_int("_loader") && !filter->get_int(kShotcutHiddenProperty)) {
+            if (Util::isUserFilter(filter.data())) {
                 int filterIn = in;
                 int filterOut = out;
                 if (filter->get(kFilterInProperty))
@@ -1257,15 +1485,16 @@ void Controller::adjustFilters(Producer &producer, int index)
                                      filter->get_length()
                                          - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
                     filter->anim_set(key, 0, filter->get_length() - 1);
-                } else if (filterName == "fadeOutMovit") {
-                    filter->clear("opacity");
-                    filter->anim_set("opacity",
+                } else if (filterName == "fadeOutMovit" || filterName == "fadeOutVulkan") {
+                    const char *key = (filterName == "fadeOutVulkan") ? "param.opacity" : "opacity";
+                    filter->clear(key);
+                    filter->anim_set(key,
                                      1,
                                      filter->get_length()
                                          - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
                                      0,
-                                     mlt_keyframe_smooth);
-                    filter->anim_set("opacity", 0, filter->get_length() - 1);
+                                     mlt_keyframe_smooth_natural);
+                    filter->anim_set(key, 0, filter->get_length() - 1);
                 } else if (filterName == "fadeOutVolume") {
                     filter->clear("level");
                     filter->anim_set("level",
@@ -1278,17 +1507,8 @@ void Controller::adjustFilters(Producer &producer, int index)
                     QmlMetadata *meta = MAIN.filterController()->metadataForService(filter.data());
                     if (meta && meta->keyframes()) {
                         foreach (QString name, meta->keyframes()->simpleProperties()) {
-                            if (!filter->get_animation(name.toUtf8().constData())) {
-                                // Cause a string property to be interpreted as animated value.
-                                if (meta->keyframes()->parameter(name)->isColor())
-                                    filter->anim_get_color(name.toUtf8().constData(),
-                                                           0,
-                                                           filter->get_length());
-                                else
-                                    filter->anim_get_double(name.toUtf8().constData(),
-                                                            0,
-                                                            filter->get_length());
-                            }
+                            if (!filter->get_animation(name.toUtf8().constData()))
+                                promoteSimpleKeyframeProperty(*filter, meta, name);
                             Mlt::Animation animation = filter->get_animation(
                                 name.toUtf8().constData());
                             if (animation.is_valid()) {
@@ -1428,15 +1648,16 @@ void Controller::adjustFilter(
                                  filter->get_length()
                                      - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
                 filter->anim_set(key, 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutMovit") {
-                filter->clear("opacity");
-                filter->anim_set("opacity",
+            } else if (filterName == "fadeOutMovit" || filterName == "fadeOutVulkan") {
+                const char *key = (filterName == "fadeOutVulkan") ? "param.opacity" : "opacity";
+                filter->clear(key);
+                filter->anim_set(key,
                                  1,
                                  filter->get_length()
                                      - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
                                  0,
-                                 mlt_keyframe_smooth);
-                filter->anim_set("opacity", 0, filter->get_length() - 1);
+                                 mlt_keyframe_smooth_natural);
+                filter->anim_set(key, 0, filter->get_length() - 1);
             } else if (filterName == "fadeOutVolume") {
                 filter->clear("level");
                 filter->anim_set("level",
@@ -1446,8 +1667,7 @@ void Controller::adjustFilter(
                 filter->anim_set("level", -60, filter->get_length() - 1);
             }
             emit MAIN.serviceInChanged(inDelta, filter);
-        } else if (!filter->get_int("_loader") && !filter->get_int(kShotcutHiddenProperty)
-                   && filter->get_in() <= in) {
+        } else if (Util::isUserFilter(filter) && filter->get_in() <= in) {
             filter->set_in_and_out(in + inDelta, filter->get_out());
             emit MAIN.serviceInChanged(inDelta, filter);
         }
@@ -1468,15 +1688,16 @@ void Controller::adjustFilter(
                                  filter->get_length()
                                      - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
                 filter->anim_set(key, 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutMovit") {
-                filter->clear("opacity");
-                filter->anim_set("opacity",
+            } else if (filterName == "fadeOutMovit" || filterName == "fadeOutVulkan") {
+                const char *key = (filterName == "fadeOutVulkan") ? "param.opacity" : "opacity";
+                filter->clear(key);
+                filter->anim_set(key,
                                  1,
                                  filter->get_length()
                                      - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
                                  0,
-                                 mlt_keyframe_smooth);
-                filter->anim_set("opacity", 0, filter->get_length() - 1);
+                                 mlt_keyframe_smooth_natural);
+                filter->anim_set(key, 0, filter->get_length() - 1);
             } else if (filterName == "fadeOutVolume") {
                 filter->clear("level");
                 filter->anim_set("level",
@@ -1486,8 +1707,7 @@ void Controller::adjustFilter(
                 filter->anim_set("level", -60, filter->get_length() - 1);
             }
             emit MAIN.serviceOutChanged(outDelta, filter);
-        } else if (!filter->get_int("_loader") && !filter->get_int(kShotcutHiddenProperty)
-                   && filter->get_out() >= out) {
+        } else if (Util::isUserFilter(filter) && filter->get_out() >= out) {
             filter->set_in_and_out(filter->get_in(), out - outDelta);
             emit MAIN.serviceOutChanged(outDelta, filter);
 
@@ -1495,17 +1715,8 @@ void Controller::adjustFilter(
             if ((filter->get_int(kShotcutAnimInProperty) || filter->get_int(kShotcutAnimOutProperty))
                 && meta && meta->keyframes()) {
                 for (const QString &name : meta->keyframes()->simpleProperties()) {
-                    if (!filter->get_animation(name.toUtf8().constData())) {
-                        // Cause a string property to be interpreted as animated value.
-                        if (meta->keyframes()->parameter(name)->isColor())
-                            filter->anim_get_color(name.toUtf8().constData(),
-                                                   0,
-                                                   filter->get_length());
-                        else
-                            filter->anim_get_double(name.toUtf8().constData(),
-                                                    0,
-                                                    filter->get_length());
-                    }
+                    if (!filter->get_animation(name.toUtf8().constData()))
+                        promoteSimpleKeyframeProperty(*filter, meta, name);
                     Mlt::Animation animation = filter->get_animation(name.toUtf8().constData());
                     if (animation.is_valid()) {
                         int n = animation.key_count();
@@ -1728,12 +1939,18 @@ bool Controller::isTrackProducer(Producer &producer)
            || (service_type == mlt_service_tractor_type && producer.get_int(kShotcutXmlProperty));
 }
 
+bool Controller::isClipProducer(Producer &producer)
+{
+    // meta.fx_cut is on the parent producer; playlist cuts are not the parent.
+    return !isTrackProducer(producer) && !producer.parent().get_int("meta.fx_cut");
+}
+
 int Controller::checkFile(const QString &path)
 {
     int error = 0;
     if (path.endsWith(".json") || path.endsWith(".rawr") || path.endsWith(".lottie")
         || path.endsWith(".riv") || path.endsWith(".tgs") || path.endsWith(".avd")
-        || path.endsWith(".aep")) {
+        || path.endsWith(".aep") || path.endsWith(".lot")) {
         QString shotcutPath = qApp->applicationDirPath();
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
         QFileInfo meltPath(shotcutPath, "melt-7");
@@ -1758,6 +1975,40 @@ bool Controller::blockRefresh(bool block)
 {
     m_blockRefresh = block;
     return m_blockRefresh;
+}
+
+void Controller::configureHardwareDecoder(bool enable)
+{
+    auto var = "MLT_AVFORMAT_HWACCEL";
+    if (enable) {
+        if (!qEnvironmentVariableIsSet(var)) {
+#if defined(Q_OS_MAC)
+            qputenv(var, "videotoolbox");
+#elif defined(Q_OS_WIN)
+#if defined(USE_VULKAN_DECODE)
+            if (Settings.isVulkan())
+                qputenv(var, "vulkan");
+            else
+#endif
+                qputenv(var, "d3d11va");
+#elif defined(Q_OS_LINUX)
+            qputenv(var, "vaapi");
+#endif
+        }
+    } else {
+        qunsetenv("MLT_AVFORMAT_HWACCEL");
+    }
+}
+
+void Controller::setSafeMode()
+{
+    if (Settings.safeMode()) {
+        ::qputenv("MLT_REPOSITORY_DENY", "libmltqt:libmltglaxnimate:libmltopenfx");
+        ::qputenv("VST_PATH", "C:/__shotcut_safe_mode_no_vst__");
+    } else {
+        ::qputenv("MLT_REPOSITORY_DENY", "libmltqt:libmltglaxnimate");
+        ::qunsetenv("VST_PATH");
+    }
 }
 
 void TransportControl::play(double speed)

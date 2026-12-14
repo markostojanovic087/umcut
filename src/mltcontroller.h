@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,6 +19,8 @@
 #define MLTCONTROLLER_H
 
 #include "transportcontrol.h"
+
+#include "settings.h"
 
 #include <Mlt.h>
 #include <QImage>
@@ -70,6 +72,8 @@ public:
     static Controller &singleton(QObject *parent = nullptr);
     virtual ~Controller();
     static void destroy();
+    /* Write the placebo shader cache. Normal quit uses _Exit() and skips ~Controller(). */
+    static void savePlaceboCache();
 
     virtual QObject *videoWidget() = 0;
     virtual int setProducer(Mlt::Producer *, bool isMulti = false);
@@ -100,6 +104,7 @@ public:
     int consumerChanged();
     void setProfile(const QString &profile_name);
     void setAudioChannels(int audioChannels);
+    void setProcessingMode(ShotcutSettings::ProcessingMode mode);
     QString resource() const;
     bool isSeekable(Mlt::Producer *p = nullptr) const;
     int maxFrameCount() const;
@@ -119,7 +124,7 @@ public:
     void setIn(int);
     void setOut(int);
     void fixLengthProperties(Service &service);
-    void restart(const QString &xml = "");
+    void reload(const QString &xml);
     void resetURL();
     QImage image(Frame *frame, int width, int height);
     QImage image(Mlt::Producer &producer, int frameNumber, int width, int height);
@@ -151,6 +156,10 @@ public:
     QString filtersClipboardXML() { return XML(m_filtersClipboard.get()); }
 
     int audioChannels() const { return m_audioChannels; }
+    ShotcutSettings::ProcessingMode processingMode() const { return m_processingMode; }
+    QString colorTrc() const;
+    void setColorTrc(const QString &trc);
+    bool isHDR() const;
     Mlt::Repository *repository() const { return m_repo; }
     Mlt::Profile &profile() { return m_profile; }
     Mlt::Profile &previewProfile() { return m_previewProfile; }
@@ -174,8 +183,14 @@ public:
     static bool fullRange(Mlt::Producer &producer);
     static bool isMltXml(const QString &s) { return s.contains("<mlt "); }
     static bool isTrackProducer(Mlt::Producer &producer);
+    static bool isClipProducer(Mlt::Producer &producer);
     static int checkFile(const QString &path);
     bool blockRefresh(bool block);
+    void configureHardwareDecoder(bool enable);
+    static void setSafeMode();
+    static bool isVulkanFilter(const QString &service);
+    static bool isGpuFilter(const QString &service);
+    static const char *lumaTransitionService();
 
     class RefreshBlocker
     {
@@ -187,12 +202,17 @@ public:
 protected:
     Mlt::Repository *m_repo;
     QScopedPointer<Mlt::Producer> m_producer;
-    QScopedPointer<Mlt::FilteredConsumer> m_consumer;
+    QScopedPointer<Mlt::Consumer> m_consumer;
+    // pause() starts the consumer again on the current producer. A caller that
+    // is about to drop that producer returns false so close() only stops it.
+    virtual bool pauseOnClose() const { return true; }
 
 private:
     Mlt::Profile m_profile;
     Mlt::Profile m_previewProfile;
     int m_audioChannels{2};
+    ShotcutSettings::ProcessingMode m_processingMode{ShotcutSettings::Native8Cpu};
+    QString m_colorTrc;
     QScopedPointer<Mlt::Filter> m_jackFilter;
     QString m_url;
     double m_volume{1.0};

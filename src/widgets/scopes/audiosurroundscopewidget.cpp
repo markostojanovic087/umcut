@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -54,6 +54,7 @@ AudioSurroundScopeWidget::AudioSurroundScopeWidget()
 {
     LOG_DEBUG() << "begin";
 
+    setWhatsThis("https://forum.shotcut.org/t/audio-surround-scope/43816/1");
     connect(&Settings, &ShotcutSettings::playerAudioChannelsChanged, this, [&]() {
         m_channelsChanged = true;
         m_channels = Settings.playerAudioChannels();
@@ -95,7 +96,7 @@ void AudioSurroundScopeWidget::refreshScope(const QSize &size, bool full)
         int channels = m_frame.get_audio_channels();
         int samples = m_frame.get_audio_samples();
         QVector<double> levels;
-        const int16_t *audio = m_frame.get_audio();
+        const int16_t *audio = static_cast<const int16_t *>(m_frame.get_audio(mlt_audio_s16));
         for (int c = 0; c < channels; c++) {
             int16_t peak = 0;
             const int16_t *p = audio + c;
