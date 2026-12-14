@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -16,15 +16,19 @@
  */
 
 #include "encodedock.h"
+
 #include "ui_encodedock.h"
+#include <functional>
 
 #include "Logger.h"
 #include "dialogs/addencodepresetdialog.h"
 #include "dialogs/listselectiondialog.h"
 #include "dialogs/multifileexportdialog.h"
 #include "findanalysisfilterparser.h"
+#include "gpuinfo.h"
 #include "jobqueue.h"
 #include "jobs/encodejob.h"
+#include "jobs/exportjobbuilder.h"
 #include "mainwindow.h"
 #include "mltcontroller.h"
 #include "models/markersmodel.h"
@@ -36,7 +40,9 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QTimer>
+#include <QUrl>
 #include <QtMath>
 #include <QtWidgets>
 #include <QtXml>
@@ -46,12 +52,9 @@
 #define TO_RELATIVE(min, max, abs) qRound(100.0f * float((abs) - (min)) / float((max) - (min)))
 static const int kOpenCaptureFileDelayMs = 1500;
 static const int kCustomPresetFileNameRole = Qt::UserRole + 1;
-#ifdef Q_OS_WIN
-static const QString kNullTarget = "nul";
-#else
-static const QString kNullTarget = "/dev/null";
-#endif
-
+static const QRegularExpression kIsoDateRegex(
+    QStringLiteral("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$"));
+static const QRegularExpression kIso639Regex(QStringLiteral("^[A-Za-z]{3}$"));
 static double getBufferSize(Mlt::Properties &preset, const char *property);
 
 static Mlt::Filter getReframeFilter(Mlt::Service *service)
@@ -64,6 +67,19 @@ static Mlt::Filter getReframeFilter(Mlt::Service *service)
                 return Mlt::Filter(filter->get_filter());
         }
     return Mlt::Filter();
+}
+
+static bool isHardwareEncoder(const QString &vcodec)
+{
+    return vcodec.endsWith("_amf") || vcodec.endsWith("_mf") || vcodec.endsWith("_nvenc")
+           || vcodec.endsWith("_qsv") || vcodec.endsWith("_vaapi")
+           || vcodec.endsWith("_videotoolbox") || vcodec.endsWith("_vulkan");
+}
+
+// Only a *_vulkan encoder can accept mlt_image_format=vulkan; others take a CPU frame.
+static bool isVulkanEncoder(const QString &vcodec)
+{
+    return vcodec.endsWith("_vulkan");
 }
 
 EncodeDock::EncodeDock(QWidget *parent)
@@ -81,7 +97,7 @@ EncodeDock::EncodeDock(QWidget *parent)
     Util::setColorsToHighlight(ui->resampleWarningLabel);
     hideResampleWarning(true);
     // TODO: Reframe does not work--even affine filter
-    if (Settings.playerGPU()) {
+    if (Settings.isMovit()) {
         ui->reframeLabel->hide();
         ui->reframeButton->hide();
         delete ui->horizontalLayout_22;
@@ -90,6 +106,15 @@ EncodeDock::EncodeDock(QWidget *parent)
     ui->advancedButton->setChecked(Settings.encodeAdvanced());
     ui->advancedCheckBox->setChecked(Settings.encodeAdvanced());
     on_advancedButton_clicked(ui->advancedButton->isChecked());
+    ui->metaDateLineEdit->setValidator(
+        new QRegularExpressionValidator(kIsoDateRegex, ui->metaDateLineEdit));
+    ui->metaLanguageLineEdit->setValidator(
+        new QRegularExpressionValidator(kIso639Regex, ui->metaLanguageLineEdit));
+#if LIBMLT_VERSION_INT < ((7 << 16) + (37 << 8))
+    ui->coverArtLabel->setVisible(false);
+    ui->coverArtLineEdit->setVisible(false);
+    ui->coverArtButton->setVisible(false);
+#endif
 #if QT_POINTER_SIZE == 4
     // On 32-bit process, limit multi-threading to mitigate running out of memory.
     ui->parallelCheckbox->setChecked(false);
@@ -100,7 +125,9 @@ EncodeDock::EncodeDock(QWidget *parent)
 #endif
     if (QThread::idealThreadCount() < 3)
         ui->parallelCheckbox->setHidden(true);
-    toggleViewAction()->setIcon(windowIcon());
+    QIcon icon = QIcon::fromTheme("media-record",
+                                  QIcon(":/icons/oxygen/32x32/actions/media-record.png"));
+    toggleViewAction()->setIcon(icon);
 
     connect(ui->videoBitrateCombo,
             SIGNAL(currentIndexChanged(int)),
@@ -154,6 +181,7 @@ EncodeDock::EncodeDock(QWidget *parent)
 
     ui->hwencodeCheckBox->setChecked(Settings.encodeUseHardware()
                                      && !Settings.encodeHardware().isEmpty());
+    ui->hwdecodeCheckBox->setChecked(Settings.encodeHardwareDecoder());
 
     on_resetButton_clicked();
 
@@ -169,7 +197,7 @@ EncodeDock::~EncodeDock()
     delete m_profiles;
 }
 
-void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
+void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset, bool isDefault)
 {
     double audioQuality = -1.0;
     int videoQuality = -1;
@@ -177,18 +205,35 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
     QChar decimalPoint = MLT.decimalPoint();
     QString acodec = QString::fromLatin1(preset.get("acodec"));
     QString vcodec = QString::fromLatin1(preset.get("vcodec"));
+    ui->coverArtLineEdit->clear();
+    ui->metaTitleLineEdit->clear();
+    ui->metaArtistLineEdit->clear();
+    ui->metaCommentLineEdit->clear();
+    ui->metaCopyrightLineEdit->clear();
+    ui->metaDateLineEdit->clear();
+    ui->metaDescriptionLineEdit->clear();
+    ui->metaGenreLineEdit->clear();
+    ui->metaLanguageLineEdit->clear();
 
     if (ui->hwencodeCheckBox->isChecked()) {
-        foreach (const QString &hw, Settings.encodeHardware()) {
-            if ((vcodec == "libx264" && hw.startsWith("h264"))
-                || (vcodec == "libx265" && hw.startsWith("hevc"))
-                || (vcodec == "libvpx-vp9" && hw.startsWith("vp9"))
-                || (vcodec == "libsvtav1" && hw.startsWith("av1"))) {
-                vcodec = hw;
-                break;
-            }
-        }
+        // Prefer the hardware encoder family that matches the user-selected GPU vendor
+        // (NVIDIA -> *_nvenc, AMD -> *_amf, Intel -> *_qsv) so that selecting the
+        // discrete NVIDIA GPU drives export through NVENC even when an AMD (AMF) encoder
+        // also passed detection and happens to come first. Vulkan processing mode prefers
+        // a configured *_vulkan encoder so the export can keep a Vulkan frame. 10-bit
+        // video skips H.264 hardware encoders, which do not support it. See gpuinfo.cpp.
+        const bool is10bit = QString::fromLatin1(preset.get("pix_fmt")).contains("p10le");
+        const QString chosen = preferredHardwareVcodec(Settings.encodeHardware(),
+                                                       vcodec,
+                                                       Settings.gpuAdapterVendorId(),
+                                                       is10bit,
+                                                       Settings.isVulkan());
+        if (!chosen.isEmpty())
+            vcodec = chosen;
     }
+
+    if (vcodec == "hevc_vaapi")
+        preset.clear("vtag");
 
     ui->disableAudioCheckbox->setChecked(preset.get_int("an"));
     ui->disableVideoCheckbox->setChecked(preset.get_int("vn"));
@@ -200,7 +245,8 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
 
         // Apple needs codec ID hvc1 even though technically that is not what we are writing.
         QString f = preset.get("f");
-        if (!preset.property_exists("vtag") && (f == "mp4" || f == "mov")) {
+        if (vcodec != "hevc_vaapi" && !preset.property_exists("vtag")
+            && (f == "mp4" || f == "mov")) {
             other.append("vtag=hvc1");
         }
     }
@@ -291,20 +337,15 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
                 ui->fpsSpinner->setValue(preset.get_double("frame_rate_num")
                                          / preset.get_double("frame_rate_den"));
         } else if (name == "pix_fmt") {
-            // Handle 10 bit encoding with hardware encoder and GPU Effects
+            // Handle 10-bit encoding
             if (value.contains("p10le")) {
-                if (Settings.playerGPU()) {
-                    if (value == "yuva444p10le") {
-                        other.append("mlt_image_format=rgba");
-                    } else {
-                        other.append("mlt_image_format=yuv444p10");
-                    }
-                } else if (!other.contains("mlt_image_format=rgb")) {
+                // Let 8-bit processing modes utilize full range RGB
+                const auto pm = Settings.processingMode();
+                if ((pm == ShotcutSettings::Native8Cpu) && !other.contains("mlt_image_format=rgb")) {
                     other.append("mlt_image_format=rgb");
                 }
                 // Hardware encoder
-                if (vcodec.endsWith("_nvenc") || vcodec.endsWith("_qsv")
-                    || vcodec.endsWith("_vaapi") || vcodec.endsWith("_videotoolbox")) {
+                if (isHardwareEncoder(vcodec)) {
                     value = "p010le";
                 }
             }
@@ -364,14 +405,12 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
                                               : preset.get("deinterlace_method");
             if (name == "onefield")
                 ui->deinterlacerCombo->setCurrentIndex(0);
-            else if (name == "linearblend")
-                ui->deinterlacerCombo->setCurrentIndex(1);
             else if (name == "yadif-nospatial")
-                ui->deinterlacerCombo->setCurrentIndex(2);
+                ui->deinterlacerCombo->setCurrentIndex(1);
             else if (name == "yadif")
-                ui->deinterlacerCombo->setCurrentIndex(3);
+                ui->deinterlacerCombo->setCurrentIndex(2);
             else if (name == "bwdif")
-                ui->deinterlacerCombo->setCurrentIndex(4);
+                ui->deinterlacerCombo->setCurrentIndex(3);
         } else if (name == "rescale") {
             if (value == "nearest" || value == "neighbor")
                 ui->interpolationCombo->setCurrentIndex(0);
@@ -383,11 +422,29 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
                 ui->interpolationCombo->setCurrentIndex(3);
         } else if (name == "color_range" && (value == "pc" || value == "jpeg")) {
             ui->rangeComboBox->setCurrentIndex(1);
+        } else if (name == "attached_pic") {
+            ui->coverArtLineEdit->setText(value);
+        } else if (name == "meta.attr.title.markup") {
+            ui->metaTitleLineEdit->setText(value);
+        } else if (name == "meta.attr.artist.markup") {
+            ui->metaArtistLineEdit->setText(value);
+        } else if (name == "meta.attr.comment.markup") {
+            ui->metaCommentLineEdit->setText(value);
+        } else if (name == "meta.attr.copyright.markup") {
+            ui->metaCopyrightLineEdit->setText(value);
+        } else if (name == "meta.attr.date.markup") {
+            ui->metaDateLineEdit->setText(value);
+        } else if (name == "meta.attr.description.markup") {
+            ui->metaDescriptionLineEdit->setText(value);
+        } else if (name == "meta.attr.genre.markup") {
+            ui->metaGenreLineEdit->setText(value);
+        } else if (name == "alang") {
+            ui->metaLanguageLineEdit->setText(value);
         } else {
             if (name != "an" && name != "vn" && name != "threads"
                 && !(name == "frame_rate_den" && preset.property_exists("frame_rate_num"))
-                && !name.startsWith('_') && !name.startsWith("qp_")
-                && !name.startsWith("meta.preset.")) {
+                && !(name == "vtag" && vcodec == "hevc_vaapi") && !name.startsWith('_')
+                && !name.startsWith("qp_") && !name.startsWith("meta.preset.")) {
                 other.append(QStringLiteral("%1=%2").arg(name, value));
             }
         }
@@ -444,10 +501,7 @@ void EncodeDock::loadPresetFromProperties(Mlt::Properties &preset)
             ui->videoQualitySpinner->setValue(TO_RELATIVE(31, 1, videoQuality));
         }
     }
-    vcodec = QString::fromLatin1(preset.get("vcodec"));
-    auto resetBframes = !vcodec.contains("nvenc") && !vcodec.endsWith("_amf")
-                        && !vcodec.endsWith("_qsv");
-    onVideoCodecComboChanged(ui->videoCodecCombo->currentIndex(), true, resetBframes);
+    onVideoCodecComboChanged(ui->videoCodecCombo->currentIndex(), true, isDefault);
     on_audioRateControlCombo_activated(ui->audioRateControlCombo->currentIndex());
     on_videoRateControlCombo_activated(ui->videoRateControlCombo->currentIndex());
     if (m_extension.isEmpty()) {
@@ -504,6 +558,7 @@ void EncodeDock::onProducerOpened()
     }
     ui->otherTipLabel->setText(tr("You must enter numeric values using '%1' as the decimal point.")
                                    .arg(MLT.decimalPoint()));
+    updateHdrMetaButton();
 }
 
 void EncodeDock::loadPresets()
@@ -518,9 +573,12 @@ void EncodeDock::loadPresets()
     if (dir.cd("presets") && dir.cd("encode")) {
         QStringList entries = dir.entryList(QDir::Files | QDir::NoDotAndDotDot | QDir::Readable);
         foreach (QString name, entries) {
+            auto displayName = QUrl::fromPercentEncoding(name.toUtf8());
+            if (name != QUrl::toPercentEncoding(displayName))
+                displayName = name;
             // Create a category node if the name includes a ).
-            QStringList nameParts = name.split(')');
-            if (nameParts.count() > 1 && !nameParts[1].isEmpty() && !name.contains('(')) {
+            QStringList nameParts = displayName.split(')');
+            if (nameParts.count() > 1 && !nameParts[1].isEmpty() && !displayName.contains('(')) {
                 // See if there is already a category node with this name.
                 int row;
                 for (row = 0; row < grandParentItem->rowCount(); row++) {
@@ -598,9 +656,12 @@ void EncodeDock::loadPresets()
                 }
                 QStandardItem *item = new QStandardItem(nameParts.join('/'));
                 item->setData(QString(m_presets->get_name(j)));
-                if (preset.get("meta.preset.note"))
+                if (preset.property_exists("meta.preset.note"))
                     item->setToolTip(QStringLiteral("<p>%1</p>")
                                          .arg(QString::fromUtf8(preset.get("meta.preset.note"))));
+                if (preset.property_exists("meta.preset.extension"))
+                    item->setData(QString::fromLatin1(preset.get("meta.preset.extension")),
+                                  Qt::UserRole + 2);
                 parentItem->appendRow(item);
             }
         }
@@ -622,6 +683,42 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
     if (p && p->is_valid()) {
         foreach (QString line, ui->advancedTextEdit->toPlainText().split("\n"))
             p->parse(line.toUtf8().constData());
+        if (!ui->coverArtLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "attached_pic",
+                        ui->coverArtLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaTitleLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.title.markup",
+                        ui->metaTitleLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaArtistLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.artist.markup",
+                        ui->metaArtistLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaCommentLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.comment.markup",
+                        ui->metaCommentLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaCopyrightLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.copyright.markup",
+                        ui->metaCopyrightLineEdit->text().trimmed().toUtf8().constData());
+        if (kIsoDateRegex.match(ui->metaDateLineEdit->text().trimmed()).hasMatch())
+            setIfNotSet(p,
+                        "meta.attr.date.markup",
+                        ui->metaDateLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaDescriptionLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.description.markup",
+                        ui->metaDescriptionLineEdit->text().trimmed().toUtf8().constData());
+        if (!ui->metaGenreLineEdit->text().trimmed().isEmpty())
+            setIfNotSet(p,
+                        "meta.attr.genre.markup",
+                        ui->metaGenreLineEdit->text().trimmed().toUtf8().constData());
+        if (kIso639Regex.match(ui->metaLanguageLineEdit->text().trimmed()).hasMatch())
+            setIfNotSet(p,
+                        "alang",
+                        ui->metaLanguageLineEdit->text().trimmed().toLower().toUtf8().constData());
         if (realtime)
             setIfNotSet(p, "real_time", realtime);
         if (ui->formatCombo->currentIndex() != 0)
@@ -756,6 +853,32 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                 // Also set some properties so that custom presets can be interpreted properly.
                 setIfNotSet(p, "g", ui->gopSpinner->value());
                 setIfNotSet(p, "bf", ui->bFramesSpinner->value());
+                // Inject HDR10 metadata when the source is PQ.
+                if (MLT.colorTrc() == QLatin1String("smpte2084")) {
+                    if ((m_hdrMaxCll > 0 || m_hdrMaxFall > 0)
+                        && !x265params.contains(QLatin1String("max-cll="))) {
+                        x265params = QStringLiteral("max-cll=%1,%2:%3")
+                                         .arg(m_hdrMaxCll)
+                                         .arg(m_hdrMaxFall)
+                                         .arg(x265params);
+                    }
+                    if ((m_hdrMaxLuminance > 0.0 || m_hdrMinLuminance > 0.0)
+                        && !x265params.contains(QLatin1String("master-display="))) {
+                        const QString primaries
+                            = (m_hdrMasterPreset == 1)
+                                  // Display P3 (D65)
+                                  ? QStringLiteral(
+                                      "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)")
+                                  // BT.2020 (default)
+                                  : QStringLiteral(
+                                      "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)");
+                        x265params = QStringLiteral("master-display=%1L(%2,%3):%4")
+                                         .arg(primaries)
+                                         .arg(qRound(m_hdrMaxLuminance * 10000.0))
+                                         .arg(qRound(m_hdrMinLuminance * 10000.0))
+                                         .arg(x265params);
+                    }
+                }
                 p->set("x265-params", x265params.toUtf8().constData());
             } else if (vcodec == "libsvtav1") {
                 QString bitrate_text = ui->videoBitrateCombo->currentText();
@@ -821,6 +944,31 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                 QString origParams = QString::fromUtf8(p->get("svtav1-params"));
                 if (!origParams.isEmpty())
                     encParams << origParams;
+                // Inject HDR10 mastering metadata into svtav1-params when the source is PQ.
+                if ((m_hdrMaxCll > 0 || m_hdrMaxFall > 0)
+                    && MLT.colorTrc() == QLatin1String("smpte2084")) {
+                    const bool hasCll = encParams.filter(QLatin1String("max-cll=")).isEmpty()
+                                        && !origParams.contains(QLatin1String("max-cll="));
+                    if (hasCll)
+                        encParams << QStringLiteral("max-cll=%1,%2")
+                                         .arg(m_hdrMaxCll)
+                                         .arg(m_hdrMaxFall);
+                    const bool hasMd
+                        = encParams.filter(QLatin1String("mastering-display=")).isEmpty()
+                          && !origParams.contains(QLatin1String("mastering-display="));
+                    if (hasMd) {
+                        const QString primaries
+                            = (m_hdrMasterPreset == 1)
+                                  ? QStringLiteral(
+                                      "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)")
+                                  : QStringLiteral(
+                                      "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)");
+                        encParams << QStringLiteral("mastering-display=%1L(%2,%3)")
+                                         .arg(primaries)
+                                         .arg(qRound(m_hdrMaxLuminance * 10000.0))
+                                         .arg(qRound(m_hdrMinLuminance * 10000.0));
+                    }
+                }
 
                 p->set("svtav1-params", encParams.join(':').toUtf8().constData());
             } else if (vcodec.contains("nvenc")) {
@@ -864,6 +1012,32 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                 // Also set some properties so that custom presets can be interpreted properly.
                 setIfNotSet(p, "g", ui->gopSpinner->value());
                 setIfNotSet(p, "bf", ui->bFramesSpinner->value());
+                // Inject HDR10 mastering metadata for hevc_nvenc when the source is PQ.
+                if (vcodec == "hevc_nvenc" && (m_hdrMaxCll > 0 || m_hdrMaxFall > 0)
+                    && MLT.colorTrc() == QLatin1String("smpte2084")) {
+                    if (!p->get("max_cll"))
+                        p->set("max_cll",
+                               QStringLiteral("%1,%2")
+                                   .arg(m_hdrMaxCll)
+                                   .arg(m_hdrMaxFall)
+                                   .toUtf8()
+                                   .constData());
+                    if (!p->get("master_display")) {
+                        const QString primaries
+                            = (m_hdrMasterPreset == 1)
+                                  ? QStringLiteral(
+                                      "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)")
+                                  : QStringLiteral(
+                                      "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)");
+                        p->set("master_display",
+                               QStringLiteral("%1L(%2,%3)")
+                                   .arg(primaries)
+                                   .arg(qRound(m_hdrMaxLuminance * 10000.0))
+                                   .arg(qRound(m_hdrMinLuminance * 10000.0))
+                                   .toUtf8()
+                                   .constData());
+                    }
+                }
             } else if (vcodec.endsWith("_amf")) {
                 switch (ui->videoRateControlCombo->currentIndex()) {
                 case RateControlAverage:
@@ -978,9 +1152,12 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                         setIfNotSet(p, "crf", TO_ABSOLUTE(51, 0, vq));
                     } else if (vcodec.startsWith("libvpx") || vcodec.startsWith("libaom-")) {
                         setIfNotSet(p, "crf", TO_ABSOLUTE(63, 0, vq));
-                        setIfNotSet(p,
-                                    "vb",
-                                    0); // VP9 needs this to prevent constrained quality mode.
+                        setIfNotSet(
+                            p,
+                            "vb",
+                            (vcodec == "libvpx")
+                                ? "100M" // VP8 needs a sufficiently high bitrate; otherwise logs a messaage about using a very low default bitrate
+                                : "0");  // VP9 needs 0 to prevent constrained quality mode);
                     } else if (vcodec.endsWith("_vaapi")) {
                         setIfNotSet(p, "vglobal_quality", TO_ABSOLUTE(51, 0, vq));
                         setIfNotSet(p, "vq", TO_ABSOLUTE(51, 0, vq));
@@ -1000,6 +1177,7 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                         setIfNotSet(p, "crf", TO_ABSOLUTE(51, 0, vq));
                     } else if (vcodec.startsWith("libvpx") || vcodec.startsWith("libaom-")) {
                         setIfNotSet(p, "crf", TO_ABSOLUTE(63, 0, vq));
+                        setIfNotSet(p, "vb", qRound(cvbr));
                     } else if (vcodec.endsWith("_qsv")) {
                         setIfNotSet(p, "vb", qRound(cvbr));
                     } else if (vcodec.endsWith("_videotoolbox")) {
@@ -1065,12 +1243,9 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
                 setIfNotSet(p, "deinterlacer", "onefield");
                 break;
             case 1:
-                setIfNotSet(p, "deinterlacer", "linearblend");
-                break;
-            case 2:
                 setIfNotSet(p, "deinterlacer", "yadif-nospatial");
                 break;
-            case 3:
+            case 2:
                 setIfNotSet(p, "deinterlacer", "yadif");
                 break;
             default:
@@ -1106,6 +1281,10 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
             if (ui->rangeComboBox->currentIndex()) {
                 setIfNotSet(p, "color_range", "pc");
             }
+            // Propagate HDR transfer characteristics to the encoder when the
+            // source (or profile) carries them.
+            if (MLT.isHDR())
+                setIfNotSet(p, "color_trc", MLT.colorTrc().toLatin1().constData());
             if (ui->formatCombo->currentText() == "image2")
                 setIfNotSet(p, "threads", 1);
             else if (ui->videoCodecThreadsSpinner->value() == 0
@@ -1116,9 +1295,8 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
             else
                 setIfNotSet(p, "threads", ui->videoCodecThreadsSpinner->value());
             if (ui->videoRateControlCombo->currentIndex() != RateControlQuality
-                && !vcodec.contains("nvenc") && !vcodec.endsWith("_amf") && !vcodec.endsWith("_qsv")
-                && !vcodec.endsWith("_videotoolbox") && !vcodec.endsWith("_vaapi")
-                && ui->dualPassCheckbox->isEnabled() && ui->dualPassCheckbox->isChecked())
+                && !isHardwareEncoder(vcodec) && ui->dualPassCheckbox->isEnabled()
+                && ui->dualPassCheckbox->isChecked())
                 setIfNotSet(p, "pass", 1);
             if (ui->scanModeCombo->currentIndex() == 0 && ui->fieldOrderCombo->currentIndex() == 0
                 && vcodec.startsWith("libx264")) {
@@ -1133,194 +1311,36 @@ Mlt::Properties *EncodeDock::collectProperties(int realtime, bool includeProfile
     return p;
 }
 
-void EncodeDock::collectProperties(QDomElement &node, int realtime)
+void EncodeDock::addProcessingProperties(Mlt::Properties &properties)
 {
-    Mlt::Properties *p = collectProperties(realtime);
-    if (p && p->is_valid()) {
-        for (int i = 0; i < p->count(); i++)
-            if (p->get_name(i) && strcmp(p->get_name(i), ""))
-                node.setAttribute(p->get_name(i), p->get(i));
-    }
-    delete p;
-}
-
-void EncodeDock::setSubtitleProperties(QDomElement &node, Mlt::Producer *service)
-{
-    if (!service) {
-        return;
-    }
-    int subIndex = 0;
-    for (int i = 0; i < service->filter_count(); i++) {
-        QScopedPointer<Mlt::Filter> filter(service->filter(i));
-        if (filter && filter->is_valid()
-            && filter->get("mlt_service") == QStringLiteral("subtitle_feed")) {
-            QString key = QStringLiteral("subtitle.%1.feed").arg(subIndex);
-            node.setAttribute(key, filter->get("feed"));
-            key = QStringLiteral("subtitle.%1.lang").arg(subIndex);
-            node.setAttribute(key, filter->get("lang"));
-            subIndex++;
+    const auto processingMode = Settings.processingMode();
+    if (processingMode == ShotcutSettings::Native10Cpu
+        || processingMode == ShotcutSettings::Linear10Cpu
+        || processingMode == ShotcutSettings::Linear10GpuCpu) {
+        if (!properties.property_exists("mlt_image_format")) {
+            const char *trc = properties.get("color_trc");
+            const bool isHlg = !::qstrcmp(trc, "arib-std-b67");
+            const bool isPq = !::qstrcmp(trc, "smpte2084");
+            setIfNotSet(&properties, "mlt_image_format", isHlg || isPq ? "yuv420p10" : "rgba64");
         }
     }
-}
-
-QPoint EncodeDock::addConsumerElement(
-    Mlt::Producer *service, QDomDocument &dom, const QString &target, int realtime, int pass)
-{
-    QDomElement consumerNode = dom.createElement("consumer");
-    QDomNodeList profiles = dom.elementsByTagName("profile");
-    if (profiles.isEmpty())
-        dom.documentElement().insertAfter(consumerNode, dom.documentElement());
-    else
-        dom.documentElement().insertAfter(consumerNode, profiles.at(profiles.length() - 1));
-    consumerNode.setAttribute("mlt_service", "avformat");
-    consumerNode.setAttribute("target", pass == 1 ? kNullTarget : target);
-    collectProperties(consumerNode, realtime);
-    if ("libx265" == ui->videoCodecCombo->currentText()) {
-        if (pass == 1 || pass == 2) {
-            QString x265params = consumerNode.attribute("x265-params");
-            x265params = QStringLiteral("pass=%1:stats=%2:%3")
-                             .arg(pass)
-                             .arg(QString(target).replace(":", "\\:") + "_2pass.log")
-                             .arg(x265params);
-            consumerNode.setAttribute("x265-params", x265params);
-        }
-    } else if ("libsvtav1" == ui->videoCodecCombo->currentText()) {
-        if (pass == 1 || pass == 2) {
-            QStringList encParams;
-            encParams << QStringLiteral("passes=2");
-            encParams << QStringLiteral("pass=%1").arg(pass);
-            encParams << QStringLiteral("stats=%1")
-                             .arg(QString(target).replace(":", "\\:") + "_2pass.log");
-            QString origParams = consumerNode.attribute("svtav1-params");
-            if (!origParams.isEmpty())
-                encParams << origParams;
-            consumerNode.setAttribute("svtav1-params", encParams.join(':'));
-        }
-    } else {
-        if (pass == 1 || pass == 2) {
-            consumerNode.setAttribute("pass", pass);
-            consumerNode.setAttribute("passlogfile", target + "_2pass.log");
-        }
-        if (pass == 1) {
-            consumerNode.setAttribute("fastfirstpass", 1);
-            consumerNode.removeAttribute("acodec");
-            consumerNode.setAttribute("an", 1);
-        } else {
-            consumerNode.removeAttribute("fastfirstpass");
-        }
+    if (Settings.isVulkan()) {
+        // A software encoder cannot take a Vulkan frame. rgba64 is the linear download.
+        const QString vcodec = QString::fromLatin1(properties.get("vcodec"));
+        properties.set("mlt_image_format", isVulkanEncoder(vcodec) ? "vulkan" : "rgba64");
+        properties.set("mlt_color_trc", "linear");
     }
-    if (ui->formatCombo->currentIndex() == 0 && ui->audioCodecCombo->currentIndex() == 0
-        && (target.endsWith(".mp4") || target.endsWith(".mov")))
-        consumerNode.setAttribute("strict", "experimental");
-    if (!ui->disableSubtitlesCheckbox->isChecked())
-        setSubtitleProperties(consumerNode, service);
-
-    return QPoint(consumerNode.hasAttribute("frame_rate_num")
-                      ? consumerNode.attribute("frame_rate_num").toInt()
-                      : MLT.profile().frame_rate_num(),
-                  consumerNode.hasAttribute("frame_rate_den")
-                      ? consumerNode.attribute("frame_rate_den").toInt()
-                      : MLT.profile().frame_rate_den());
-}
-
-MeltJob *EncodeDock::convertReframe(Mlt::Producer *service,
-                                    QTemporaryFile *tmp,
-                                    const QString &target,
-                                    int realtime,
-                                    int pass,
-                                    const QThread::Priority priority)
-{
-    MeltJob *job = nullptr;
-
-    // Look for the reframe filter
-    for (auto i = 0; !job && i < service->filter_count(); ++i) {
-        Mlt::Filter filter(service->filter(i));
-        if (!::qstrcmp("reframe", filter.get(kShotcutFilterProperty))
-            && !filter.get_int("disable")) {
-            // If it exists, make another XML with new profile based on reframe rect width and height
-            auto rect = filter.anim_get_rect("rect", 0);
-            LOG_DEBUG() << "Found Reframe" << rect.w << "x" << rect.h << tmp->fileName();
-            Mlt::Profile reframeProfile;
-            reframeProfile.set_explicit(1);
-            reframeProfile.set_colorspace(MLT.profile().colorspace());
-            reframeProfile.set_frame_rate(MLT.profile().frame_rate_num(),
-                                          MLT.profile().frame_rate_den());
-            reframeProfile.set_sample_aspect(1, 1);
-            reframeProfile.set_width(rect.w);
-            reframeProfile.set_height(rect.h);
-            reframeProfile.set_progressive(MLT.profile().progressive());
-            auto gcd = Util::greatestCommonDivisor(rect.w, rect.h);
-            reframeProfile.set_display_aspect(rect.w / gcd, rect.h / gcd);
-            LOG_DEBUG() << "reframe profile" << reframeProfile.width() << "x"
-                        << reframeProfile.height();
-            Mlt::Producer
-                producer(reframeProfile,
-                         "consumer",
-                         (QStringLiteral("xml:%1").arg(tmp->fileName())).toUtf8().constData());
-            Mlt::Filter affine;
-            auto rectPropertyName("rect");
-            // TODO: GPU filters on the tractor do not work yet
-            if (Settings.playerGPU()) {
-                affine = Mlt::Filter(reframeProfile, "movit.rect");
-                affine.set("valign", "middle");
-                filter.set("halign", "center");
-            } else {
-                affine = Mlt::Filter(reframeProfile, "affine");
-                affine.set("transition.valign", "middle");
-                affine.set("transition.halign", "center");
-                rectPropertyName = "transition.rect";
-            }
-            producer.attach(affine);
-
-            // set affine rect width and height same as video mode
-            // compute (negate) new affine rect X and Y for each reframe rect keyframe
-            // melt .mlt -attach affine transition.rect='-250 0 1280 720' -consumer avformat:test.mp4 width=404 height=720 display_aspect_num=404 display_aspect_den=720 sample_aspect_num=1 sample_aspect_den=1 an=1
-            auto anim = filter.get_anim("rect");
-            if (anim->key_count() > 0) {
-                // Handle keyframes
-                for (auto k = 0; k < anim->key_count(); ++k) {
-                    auto frameNum = anim->key_get_frame(k);
-                    if (frameNum >= 0) {
-                        rect = filter.anim_get_rect("rect", frameNum);
-                        rect.x = -rect.x;
-                        rect.y = -rect.y;
-                        rect.w = MLT.profile().width();
-                        rect.h = MLT.profile().height();
-                        affine.anim_set(rectPropertyName, rect, frameNum, 0, anim->key_get_type(k));
-                        if (k + 1 == anim->key_count())
-                            affine.anim_set(rectPropertyName, rect, service->get_out());
-                    }
-                }
-            } else {
-                // No keyframes
-                rect.x = -rect.x;
-                rect.y = -rect.y;
-                rect.w = MLT.profile().width();
-                rect.h = MLT.profile().height();
-                affine.set(rectPropertyName, rect);
-            }
-
-            // Serialize
-            Mlt::Consumer consumer(reframeProfile, "xml", "string");
-            consumer.set("root", "");
-            consumer.connect(producer);
-            consumer.start();
-
-            // Parse XML to add consumer element
-            QXmlStreamReader xmlReader(consumer.get("string"));
-            QDomDocument dom;
-            dom.setContent(&xmlReader, false);
-
-            auto fps = addConsumerElement(service, dom, target, realtime, pass);
-            job = new EncodeJob(QDir::toNativeSeparators(target),
-                                dom.toString(2),
-                                fps.x(),
-                                fps.y(),
-                                priority);
-            tmp->setParent(job); // job gets ownership to delete object and temp file
-        }
+    if ((processingMode == ShotcutSettings::Linear10Cpu
+         || processingMode == ShotcutSettings::Linear10GpuCpu)
+        && ::qstrcmp(properties.get("color_trc"), "arib-std-b67")
+        && ::qstrcmp(properties.get("color_trc"), "smpte2084")) {
+        setIfNotSet(&properties, "mlt_color_trc", "linear");
+        const QString imageFormat = QString::fromLatin1(properties.get("mlt_image_format"));
+        if (!::qstrcmp(properties.get("mlt_color_trc"), "linear")
+            && imageFormat != QStringLiteral("rgba64") && imageFormat != QStringLiteral("yuv444p10")
+            && imageFormat != QStringLiteral("yuv420p10"))
+            properties.set("mlt_image_format", "rgba64");
     }
-    return job;
 }
 
 MeltJob *EncodeDock::createMeltJob(Mlt::Producer *service,
@@ -1329,104 +1349,33 @@ MeltJob *EncodeDock::createMeltJob(Mlt::Producer *service,
                                    int pass,
                                    const QThread::Priority priority)
 {
-    QString caption = tr("Export File");
-    if (Util::warnIfNotWritable(target, this, caption))
-        return nullptr;
-
-    if (JOBS.targetIsInProgress(target)) {
-        QMessageBox::warning(this,
-                             windowTitle(),
-                             QObject::tr("A job already exists for %1").arg(target));
+    std::unique_ptr<Mlt::Properties> properties(collectProperties(realtime));
+    if (!properties || !properties->is_valid()) {
+        LOG_ERROR() << "Cannot resolve Export settings.";
+        QMessageBox::warning(this, tr("Export Video/Audio"), tr("Cannot resolve Export settings."));
         return nullptr;
     }
+    addProcessingProperties(*properties);
 
-    // if image sequence, change filename to include number
-    QString mytarget = target;
-    if (!ui->disableVideoCheckbox->isChecked()) {
-        const QString &codec = ui->videoCodecCombo->currentText();
-        if (codec == "bmp" || codec == "dpx" || codec == "png" || codec == "ppm"
-            || (codec == "libwebp" && ui->formatCombo->currentText() == "image2")
-            || codec == "targa" || codec == "tiff"
-            || (codec == "mjpeg" && ui->formatCombo->currentText() == "image2")) {
-            QFileInfo fi(mytarget);
-            mytarget
-                = QStringLiteral("%1/%2-%05d.%3").arg(fi.path(), fi.baseName(), fi.completeSuffix());
-        }
-    }
-
-    // Fix in/out points of filters on clip-only project.
-    QScopedPointer<Mlt::Producer> tempProducer;
-    if (MLT.isSeekable(service) && service->type() != mlt_service_chain_type)
-        if (ui->fromCombo->currentData().toString() == "clip"
-            || ui->fromCombo->currentData().toString() == "batch") {
-            QString xml = MLT.XML(service);
-            tempProducer.reset(
-                new Mlt::Producer(MLT.profile(), "xml-string", xml.toUtf8().constData()));
-            service = tempProducer.data();
-            int producerIn = tempProducer->get_in();
-            if (producerIn > 0) {
-                int n = tempProducer->filter_count();
-                for (int i = 0; i < n; i++) {
-                    QScopedPointer<Mlt::Filter> filter(tempProducer->filter(i));
-                    if (filter->get_in() > 0)
-                        filter->set_in_and_out(filter->get_in() - producerIn,
-                                               filter->get_out() - producerIn);
-                }
-            }
-        }
-
-    // get temp filename
-    auto tmp = new QTemporaryFile{Util::writableTemporaryFile(target)};
-    tmp->open();
-    QString fileName = tmp->fileName();
-    auto isProxy = ui->previewScaleCheckBox->isChecked() && Settings.proxyEnabled();
-    MLT.saveXML(fileName, service, false /* without relative paths */, tmp, isProxy);
-    tmp->close();
-
-    // parse xml
-    QFile f1(fileName);
-    f1.open(QIODevice::ReadOnly);
-    QXmlStreamReader xmlReader(&f1);
-    QDomDocument dom(fileName);
-    dom.setContent(&xmlReader, false);
-    f1.close();
-
-    // Check if the target file is a member of the project.
-    QString xml = dom.toString(0);
-    if (xml.contains(QDir::fromNativeSeparators(target))) {
-        QMessageBox::warning(this,
-                             caption,
-                             tr("You cannot write to a file that is in your project.\n"
-                                "Try again with a different folder or file name."));
-        return nullptr;
-    }
-
-    // Add autoclose to playlists.
-    QDomNodeList playlists = dom.elementsByTagName("playlist");
-    for (auto i = 0; i < playlists.length(); ++i)
-        playlists.item(i).toElement().setAttribute("autoclose", 1);
-
-    MeltJob *job = convertReframe(service, tmp, mytarget, realtime, pass, priority);
-
-    if (!job) {
-        auto fps = addConsumerElement(service, dom, mytarget, realtime, pass);
-        job = new EncodeJob(QDir::toNativeSeparators(target),
-                            dom.toString(2),
-                            fps.x(),
-                            fps.y(),
-                            priority);
-        job->setUseMultiConsumer(ui->widthSpinner->value() != MLT.profile().width()
-                                 || ui->heightSpinner->value() != MLT.profile().height()
-                                 || double(ui->aspectNumSpinner->value())
-                                            / double(ui->aspectDenSpinner->value())
-                                        != MLT.profile().dar()
-                                 || (ui->fromCombo->currentData().toString() != "clip"
-                                     && qFloor(ui->fpsSpinner->value() * 10000.0)
-                                            != qFloor(MLT.profile().fps() * 10000.0)));
-        delete tmp;
-    }
-
+    ExportJobOptions options;
+    options.realtime = realtime;
+    options.pass = pass;
+    options.priority = priority;
+    options.useHardwareDecoder = Settings.encodeHardwareDecoder();
+    options.includeSubtitles = !ui->disableSubtitlesCheckbox->isChecked();
     const auto &from = ui->fromCombo->currentData().toString();
+    options.adjustClipFilterRanges = from == "clip" || from == "batch";
+    options.useProxy = ui->previewScaleCheckBox->isChecked() && Settings.proxyEnabled();
+    options.strictFormatCompatibility = ui->formatCombo->currentIndex() == 0
+                                        && ui->audioCodecCombo->currentIndex() == 0;
+    options.useMultiConsumer = ui->widthSpinner->value() != MLT.profile().width()
+                               || ui->heightSpinner->value() != MLT.profile().height()
+                               || double(ui->aspectNumSpinner->value())
+                                          / double(ui->aspectDenSpinner->value())
+                                      != MLT.profile().dar()
+                               || (from != "clip"
+                                   && qFloor(ui->fpsSpinner->value() * 10000.0)
+                                          != qFloor(MLT.profile().fps() * 10000.0));
     if (MAIN.isMultitrackValid() && from.startsWith("marker:")) {
         bool ok = false;
         int index = from.mid(7).toInt(&ok);
@@ -1435,10 +1384,15 @@ MeltJob *EncodeDock::createMeltJob(Mlt::Producer *service,
             markersModel.load(MAIN.multitrack());
             auto marker = markersModel.getMarker(index);
             if (marker.end > marker.start) {
-                job->setInAndOut(marker.start, marker.end);
+                options.in = marker.start;
+                options.out = marker.end - 1;
             }
         }
     }
+    QString error;
+    auto *job = ExportJobBuilder::create(service, target, *properties, options, error);
+    if (!job)
+        QMessageBox::warning(this, tr("Export Video/Audio"), error);
     return job;
 }
 
@@ -1518,12 +1472,7 @@ void EncodeDock::enqueueMelt(const QStringList &targets, int realtime)
 {
     Mlt::Producer *service = fromProducer(true);
     int pass = (ui->videoRateControlCombo->currentIndex() != RateControlQuality
-                && !ui->videoCodecCombo->currentText().contains("nvenc")
-                && !ui->videoCodecCombo->currentText().endsWith("_amf")
-                && !ui->videoCodecCombo->currentText().endsWith("_mf")
-                && !ui->videoCodecCombo->currentText().endsWith("_qsv")
-                && !ui->videoCodecCombo->currentText().endsWith("_videotoolbox")
-                && !ui->videoCodecCombo->currentText().endsWith("_vaapi")
+                && !isHardwareEncoder(ui->videoCodecCombo->currentText())
                 && ui->dualPassCheckbox->isEnabled() && ui->dualPassCheckbox->isChecked())
                    ? 1
                    : 0;
@@ -1596,7 +1545,7 @@ void EncodeDock::resetOptions()
 
     ui->scanModeCombo->setCurrentIndex(1);
     on_scanModeCombo_currentIndexChanged(ui->scanModeCombo->currentIndex());
-    ui->deinterlacerCombo->setCurrentIndex(4);
+    ui->deinterlacerCombo->setCurrentIndex(3);
     ui->interpolationCombo->setCurrentIndex(1);
     ui->rangeComboBox->setCurrentIndex(0);
 
@@ -1624,12 +1573,21 @@ void EncodeDock::resetOptions()
     Mlt::Properties preset;
     preset.set("f", "mp4");
     preset.set("movflags", "+faststart");
-    preset.set("vcodec", "libx264");
     preset.set("crf", "23");
-    preset.set("preset", "fast");
-    preset.set("acodec", "aac");
+    if (Settings.processingMode() == ShotcutSettings::Native8Cpu) {
+        preset.set("vcodec", "libx264");
+        preset.set("preset", "fast");
+        preset.set("acodec", "aac");
+    } else {
+        preset.set("vcodec", "libx265");
+        preset.set("pix_fmt", "yuv420p10le");
+        preset.set("preset", "medium");
+        preset.set("vprofile", "main10");
+        preset.set("vtag", "hvc1");
+        preset.set("acodec", "aac");
+    }
     preset.set("meta.preset.extension", "mp4");
-    loadPresetFromProperties(preset);
+    loadPresetFromProperties(preset, true);
 }
 
 Mlt::Producer *EncodeDock::fromProducer(bool usePlaylistBin) const
@@ -1702,6 +1660,14 @@ void EncodeDock::onVideoCodecComboChanged(int index, bool ignorePreset, bool res
 {
     Q_UNUSED(index)
     QString vcodec = ui->videoCodecCombo->currentText();
+
+    if (isHardwareEncoder(vcodec)) {
+        ui->dualPassCheckbox->setChecked(false);
+        ui->dualPassCheckbox->setEnabled(false);
+    } else {
+        ui->dualPassCheckbox->setEnabled(true);
+    }
+
     if (vcodec.contains("nvenc")) {
         if (!ignorePreset) {
             QString newValue;
@@ -1713,23 +1679,17 @@ void EncodeDock::onVideoCodecComboChanged(int index, bool ignorePreset, bool res
             }
             ui->advancedTextEdit->setPlainText(newValue);
         }
-        if (resetBframes)
+        if (resetBframes && vcodec.startsWith("hevc_"))
             ui->bFramesSpinner->setValue(0);
-        ui->dualPassCheckbox->setChecked(false);
-        ui->dualPassCheckbox->setEnabled(false);
     } else if (vcodec.endsWith("_amf")) {
         if (resetBframes && vcodec.startsWith("hevc_"))
             ui->bFramesSpinner->setValue(0);
-        ui->dualPassCheckbox->setChecked(false);
-        ui->dualPassCheckbox->setEnabled(false);
     } else if (vcodec.endsWith("_qsv")) {
         if (vcodec.startsWith("hevc_")
             && !ui->advancedTextEdit->toPlainText().contains("load_plugin="))
             ui->advancedTextEdit->appendPlainText("\nload_plugin=hevc_hw\n");
         if (resetBframes && vcodec.startsWith("av1_"))
             ui->bFramesSpinner->setValue(0);
-        ui->dualPassCheckbox->setChecked(false);
-        ui->dualPassCheckbox->setEnabled(false);
     } else if (vcodec.endsWith("_videotoolbox")) {
         // According to FFmpeg source code, this is only on Apple Silicon
 #if defined(Q_OS_MAC) && !defined(Q_PROCESSOR_ARM)
@@ -1737,19 +1697,24 @@ void EncodeDock::onVideoCodecComboChanged(int index, bool ignorePreset, bool res
             ui->videoRateControlCombo->setCurrentIndex(RateControlAverage);
         }
 #endif
-        if (resetBframes && vcodec.startsWith("h264_"))
+        if (vcodec.startsWith("h264_"))
             ui->bFramesSpinner->setValue(0);
-        ui->dualPassCheckbox->setChecked(false);
-        ui->dualPassCheckbox->setEnabled(false);
     } else if (vcodec.endsWith("_vaapi") || vcodec.endsWith("_mf")) {
         if (resetBframes)
             ui->bFramesSpinner->setValue(0);
-        ui->dualPassCheckbox->setChecked(false);
-        ui->dualPassCheckbox->setEnabled(false);
-    } else {
-        ui->dualPassCheckbox->setEnabled(true);
     }
     on_videoQualitySpinner_valueChanged(ui->videoQualitySpinner->value());
+    updateHdrMetaButton();
+}
+
+void EncodeDock::updateHdrMetaButton()
+{
+    const QString &vcodec = ui->videoCodecCombo->currentText();
+    const bool codecSupportsHdrMeta = (vcodec == QLatin1String("libx265")
+                                       || vcodec == QLatin1String("libsvtav1")
+                                       || vcodec == QLatin1String("hevc_nvenc"));
+    const bool sourceIsPq = (MLT.colorTrc() == QLatin1String("smpte2084"));
+    ui->hdrMetaButton->setVisible(codecSupportsHdrMeta && sourceIsPq);
 }
 
 static double getBufferSize(Mlt::Properties &preset, const char *property)
@@ -1842,7 +1807,7 @@ void EncodeDock::on_encodeButton_clicked()
 
     QString directory = Settings.encodePath();
     auto projectBaseName = QFileInfo(MAIN.fileName()).completeBaseName();
-    QString caption = seekable ? tr("Export File") : tr("Capture File");
+    QString caption = seekable ? tr("Export Video/Audio") : tr("Capture File");
     if (ui->fromCombo->currentData().toString() == "batch") {
         caption = tr("Export Files");
         MultiFileExportDialog dialog(tr("Export Each Playlist Bin Item"),
@@ -1902,11 +1867,11 @@ void EncodeDock::on_encodeButton_clicked()
         // Batch encode
         int threadCount = QThread::idealThreadCount();
         if (threadCount > 2 && ui->parallelCheckbox->isChecked())
-            threadCount = qMin(threadCount - 1, 4);
+            threadCount = qMin(threadCount - 1, Settings.isVulkan() ? 3 : 4);
         else
             threadCount = 1;
         enqueueAnalysis();
-        enqueueMelt(m_outputFilenames, Settings.playerGPU() ? -1 : -threadCount);
+        enqueueMelt(m_outputFilenames, Settings.isMovit() ? -1 : -threadCount);
     } else if (MLT.producer()->get_int(kBackgroundCaptureProperty)) {
         // Capture in background
         ui->dualPassCheckbox->setChecked(false);
@@ -1950,32 +1915,10 @@ void EncodeDock::onAudioChannelsChanged()
 
 void EncodeDock::setResolutionAspectFromProfile()
 {
-    int width = MLT.profile().width();
-    int height = MLT.profile().height();
-    double sar = MLT.profile().sar();
-    int dar_numerator = width * sar;
-    int dar_denominator = height;
-
-    if (height > 0) {
-        switch (int(sar * width / height * 100)) {
-        case 133:
-            dar_numerator = 4;
-            dar_denominator = 3;
-            break;
-        case 177:
-            dar_numerator = 16;
-            dar_denominator = 9;
-            break;
-        case 56:
-            dar_numerator = 9;
-            dar_denominator = 16;
-            break;
-        }
-    }
-    ui->widthSpinner->setValue(width);
-    ui->heightSpinner->setValue(height);
-    ui->aspectNumSpinner->setValue(dar_numerator);
-    ui->aspectDenSpinner->setValue(dar_denominator);
+    ui->widthSpinner->setValue(MLT.profile().width());
+    ui->heightSpinner->setValue(MLT.profile().height());
+    ui->aspectNumSpinner->setValue(MLT.profile().display_aspect_num());
+    ui->aspectDenSpinner->setValue(MLT.profile().display_aspect_den());
 }
 
 void EncodeDock::onProfileChanged()
@@ -2085,9 +2028,15 @@ void EncodeDock::on_addPresetButton_clicked()
         foreach (QString line, ui->advancedTextEdit->toPlainText().split("\n"))
             data->parse(line.toUtf8().constData());
 
-        for (int i = 0; i < data->count(); i++)
-            if (strlen(data->get_name(i)) > 0)
-                ls << QStringLiteral("%1=%2").arg(data->get_name(i), data->get(i));
+        for (int i = 0; i < data->count(); i++) {
+            const char *name = data->get_name(i);
+            if (!name || !strlen(name) || !strcmp(name, "attached_pic"))
+                continue;
+
+            const auto key = QString::fromLatin1(name);
+            const auto value = QString::fromUtf8(data->get(i));
+            ls.append(QStringLiteral("%1=%2").arg(key, value));
+        }
     }
 
     dialog.setWindowTitle(tr("Add Export Preset"));
@@ -2135,7 +2084,8 @@ void EncodeDock::on_removePresetButton_clicked()
     QString preset = m_presetsModel.data(index, kCustomPresetFileNameRole).toString();
     QMessageBox dialog(QMessageBox::Question,
                        tr("Delete Preset"),
-                       tr("Are you sure you want to delete %1?").arg(preset),
+                       tr("Are you sure you want to delete %1?")
+                           .arg(m_presetsModel.data(index).toString()),
                        QMessageBox::No | QMessageBox::Yes,
                        this);
     dialog.setDefaultButton(QMessageBox::Yes);
@@ -2285,11 +2235,10 @@ bool PresetsProxyModel::filterAcceptsRow(int source_row, const QModelIndex &sour
         if (filterAcceptsRow(i, index))
             return true;
 
-    return sourceModel()->data(index).toString().contains(filterRegularExpression())
-           || sourceModel()
-                  ->data(index, Qt::ToolTipRole)
-                  .toString()
-                  .contains(filterRegularExpression());
+    const auto s = sourceModel()->data(index).toString()
+                   + sourceModel()->data(index, Qt::ToolTipRole).toString()
+                   + sourceModel()->data(index, Qt::UserRole + 2).toString();
+    return s.contains(filterRegularExpression());
 }
 
 void EncodeDock::on_resetButton_clicked()
@@ -2334,7 +2283,7 @@ void EncodeDock::on_fromCombo_currentIndexChanged(int index)
     auto producer = fromProducer();
     ui->reframeButton->setEnabled(producer && producer == MAIN.multitrack());
     if (MLT.isSeekable(producer))
-        ui->encodeButton->setText(tr("Export File"));
+        ui->encodeButton->setText(tr("Export Video/Audio"));
     else
         ui->encodeButton->setText(tr("Capture File"));
 }
@@ -2350,7 +2299,6 @@ void EncodeDock::on_videoCodecCombo_currentIndexChanged(int index)
     ui->gopSpinner->setEnabled(!intraOnly);
     ui->strictGopCheckBox->setEnabled(!intraOnly);
     ui->bFramesSpinner->setEnabled(!intraOnly);
-    onVideoCodecComboChanged(index);
 }
 
 void EncodeDock::on_audioCodecCombo_currentIndexChanged(int index)
@@ -2405,16 +2353,19 @@ static QStringList codecs()
 {
     QStringList codecs;
 #if defined(Q_OS_WIN)
+    codecs << "h264_vulkan";
+    codecs << "hevc_vulkan";
+    codecs << "av1_vulkan";
 #if defined(Q_PROCESSOR_ARM)
     codecs << "h264_mf";
     codecs << "hevc_mf";
 #else
-    codecs << "h264_nvenc";
-    codecs << "hevc_nvenc";
-    codecs << "av1_nvenc";
     codecs << "h264_amf";
     codecs << "hevc_amf";
     codecs << "av1_amf";
+    codecs << "h264_nvenc";
+    codecs << "hevc_nvenc";
+    codecs << "av1_nvenc";
     codecs << "h264_qsv";
     codecs << "hevc_qsv";
     codecs << "vp9_qsv";
@@ -2424,9 +2375,12 @@ static QStringList codecs()
     codecs << "h264_videotoolbox";
     codecs << "hevc_videotoolbox";
 #else
-    codecs << "av1_nvenc";
+    codecs << "h264_vulkan";
+    codecs << "hevc_vulkan";
+    codecs << "av1_vulkan";
     codecs << "h264_nvenc";
     codecs << "hevc_nvenc";
+    codecs << "av1_nvenc";
     codecs << "h264_vaapi";
     codecs << "hevc_vaapi";
     codecs << "av1_vaapi";
@@ -2456,8 +2410,13 @@ void EncodeDock::on_hwencodeCheckBox_clicked(bool checked)
         value = QString::fromLatin1(properties->get("pix_fmt"));
         if (value.contains("p010le"))
             properties->set("pix_fmt", "yuv420p10le");
-        loadPresetFromProperties(*properties);
+        loadPresetFromProperties(*properties, true);
     }
+}
+
+void EncodeDock::on_hwdecodeCheckBox_clicked(bool checked)
+{
+    Settings.setEncodeHardwareDecoder(checked);
 }
 
 void EncodeDock::on_hwencodeButton_clicked()
@@ -2589,6 +2548,13 @@ bool EncodeDock::detectHardwareEncoders()
                  << "vaapi=vaapi0:"
                  << "-filter_hw_device"
                  << "vaapi0"
+                 << "-vf"
+                 << "format=nv12,hwupload";
+        else if (codec.endsWith("_vulkan"))
+            args << "-init_hw_device"
+                 << "vulkan=vk:0"
+                 << "-filter_hw_device"
+                 << "vk"
                  << "-vf"
                  << "format=nv12,hwupload";
         else if (codec == "hevc_qsv")
@@ -2840,7 +2806,10 @@ bool EncodeDock::checkForMissingFiles()
             = QStringLiteral("%1.XXXXXX").arg(QCoreApplication::applicationName());
         tmp.reset(new QTemporaryFile(info.dir().filePath(templateFileName)));
     }
-    tmp->open();
+    if (!tmp->open()) {
+        LOG_ERROR() << "Encode: Unable to create temporary file for checking missing files";
+        return false;
+    }
     QString fileName = tmp->fileName();
     auto isProxy = ui->previewScaleCheckBox->isChecked() && Settings.proxyEnabled();
     MLT.saveXML(fileName, service, false /* without relative paths */, tmp.get(), isProxy);
@@ -2908,6 +2877,86 @@ void EncodeDock::on_aspectNumSpinner_valueChanged(int value)
 void EncodeDock::on_aspectDenSpinner_valueChanged(int value)
 {
     on_aspectNumSpinner_valueChanged(value);
+}
+
+void EncodeDock::on_coverArtButton_clicked()
+{
+    auto path = QFileDialog::getOpenFileName(this,
+                                             tr("Open Cover Art"),
+                                             Settings.openPath(),
+                                             tr("Images (*.png *.jpg *.jpeg);;All Files (*)"),
+                                             nullptr,
+                                             Util::getFileDialogOptions());
+    if (!path.isEmpty()) {
+        ui->coverArtLineEdit->setText(path);
+        Settings.setOpenPath(QFileInfo(path).path());
+    }
+}
+
+void EncodeDock::on_hdrMetaButton_clicked()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("HDR Metadata"));
+
+    auto *form = new QFormLayout;
+    form->setLabelAlignment(Qt::AlignRight);
+
+    auto *maxCllSpin = new QSpinBox;
+    maxCllSpin->setRange(0, 10000);
+    maxCllSpin->setValue(m_hdrMaxCll);
+    maxCllSpin->setSpecialValueText(tr("Not set"));
+    maxCllSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxCllSpin->setToolTip(
+        tr("Maximum Content Light Level (MaxCLL): the brightest single pixel in the entire clip"));
+    form->addRow(tr("MaxCLL"), maxCllSpin);
+
+    auto *maxFallSpin = new QSpinBox;
+    maxFallSpin->setRange(0, 10000);
+    maxFallSpin->setValue(m_hdrMaxFall);
+    maxFallSpin->setSpecialValueText(tr("Not set"));
+    maxFallSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxFallSpin->setToolTip(tr("Maximum Frame-Average Light Level (MaxFALL): the highest average "
+                               "brightness of any single frame"));
+    form->addRow(tr("MaxFALL"), maxFallSpin);
+
+    auto *primaryCombo = new QComboBox;
+    primaryCombo->addItem(tr("BT.2020 / Rec.2020"));
+    primaryCombo->addItem(tr("Display P3 (D65)"));
+    primaryCombo->setCurrentIndex(m_hdrMasterPreset);
+    form->addRow(tr("Color primaries"), primaryCombo);
+
+    auto *maxLumSpin = new QSpinBox;
+    maxLumSpin->setRange(1, 10000);
+    maxLumSpin->setValue(m_hdrMaxLuminance);
+    maxLumSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    maxLumSpin->setToolTip(tr("Display mastering maximum luminance"));
+    form->addRow(tr("Display max luminance"), maxLumSpin);
+
+    auto *minLumSpin = new QDoubleSpinBox;
+    minLumSpin->setRange(0.0, 10.0);
+    minLumSpin->setDecimals(4);
+    minLumSpin->setSingleStep(0.001);
+    minLumSpin->setValue(m_hdrMinLuminance);
+    minLumSpin->setSuffix(tr(" nits", "a measure of brightness"));
+    minLumSpin->setToolTip(tr("Display mastering minimum luminance"));
+    form->addRow(tr("Display min luminance"), minLumSpin);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    auto *vbox = new QVBoxLayout;
+    vbox->addLayout(form);
+    vbox->addWidget(buttons);
+    dialog.setLayout(vbox);
+
+    if (dialog.exec() == QDialog::Accepted) {
+        m_hdrMaxCll = maxCllSpin->value();
+        m_hdrMaxFall = maxFallSpin->value();
+        m_hdrMasterPreset = primaryCombo->currentIndex();
+        m_hdrMaxLuminance = maxLumSpin->value();
+        m_hdrMinLuminance = minLumSpin->value();
+    }
 }
 
 void EncodeDock::setReframeEnabled(bool enabled)

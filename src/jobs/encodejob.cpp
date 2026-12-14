@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -45,9 +45,13 @@ EncodeJob::EncodeJob(const QString &name,
                      const QString &xml,
                      int frameRateNum,
                      int frameRateDen,
-                     QThread::Priority priority)
-    : MeltJob(name, xml, frameRateNum, frameRateDen, priority)
+                     QThread::Priority priority,
+                     bool useHardwareDecoder)
+    : MeltJob(name, xml, frameRateNum, frameRateDen, priority, useHardwareDecoder)
 {
+    if (Settings.isVulkan())
+        setAttachPlacebo();
+
     QAction *action = new QAction(tr("Open"), this);
     action->setData("Open");
     action->setToolTip(tr("Open the output file in the Shotcut player"));
@@ -99,7 +103,10 @@ void EncodeJob::onVideoQualityTriggered()
 
         // Get temp file for the new XML.
         QScopedPointer<QTemporaryFile> tmp(Util::writableTemporaryFile(reportPath));
-        tmp->open();
+        if (!tmp->open()) {
+            LOG_ERROR() << "Failed to create temporary file" << tmp->fileName();
+            return;
+        }
 
         // Generate the XML for the comparison.
         Mlt::Tractor tractor(MLT.profile());
@@ -116,7 +123,10 @@ void EncodeJob::onVideoQualityTriggered()
 
             // Add consumer element to XML.
             QFile f1(tmp->fileName());
-            f1.open(QIODevice::ReadOnly);
+            if (!f1.open(QIODevice::ReadOnly)) {
+                LOG_ERROR() << "Failed to open XML file for reading" << tmp->fileName();
+                return;
+            }
             QDomDocument dom(tmp->fileName());
             dom.setContent(&f1);
             f1.close();
@@ -175,11 +185,11 @@ void EncodeJob::onEmbedChapters()
     std::sort(uniqueColors.begin(), uniqueColors.end(), [=](const QColor &a, const QColor &b) {
         if (a.hue() == b.hue()) {
             if (a.saturation() == b.saturation()) {
-                return a.value() <= b.value();
+                return a.value() < b.value();
             }
-            return a.saturation() <= b.saturation();
+            return a.saturation() < b.saturation();
         }
-        return a.hue() <= b.hue();
+        return a.hue() < b.hue();
     });
     QStringList colors;
     for (auto &color : uniqueColors) {
@@ -288,7 +298,10 @@ void EncodeJob::onFinished(int exitCode, QProcess::ExitStatus exitStatus)
         appendToLog(QStringLiteral("Failed with exit code %1\n").arg(exitCode));
         bool isParallel = false;
         // Parse the XML.
-        m_xml->open();
+        if (!m_xml->open()) {
+            LOG_ERROR() << "Failed to open XML file for reading" << m_xml->fileName();
+            return;
+        }
         QDomDocument dom(xmlPath());
         dom.setContent(m_xml.data());
         m_xml->close();
@@ -307,7 +320,10 @@ void EncodeJob::onFinished(int exitCode, QProcess::ExitStatus exitStatus)
             QString message(tr("Export job failed; trying again without Parallel processing."));
             MAIN.showStatusMessage(message);
             appendToLog(message.append("\n"));
-            m_xml->open();
+            if (!m_xml->open()) {
+                LOG_ERROR() << "Failed to open XML file for reading" << m_xml->fileName();
+                return;
+            }
             QTextStream textStream(m_xml.data());
             dom.save(textStream, 2);
             m_xml->close();

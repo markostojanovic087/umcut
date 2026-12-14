@@ -5,10 +5,11 @@ Metadata {
     type: Metadata.Filter
     objectName: 'cropCircle'
     name: qsTr('Crop: Circle')
-    keywords: qsTr('trim remove oval ellipse', 'search keywords for the Crop: Circle video filter') + ' crop: circle #rgba'
+    keywords: qsTr('trim remove oval ellipse', 'search keywords for the Crop: Circle video filter') + ' crop: circle #rgba #10bit'
     mlt_service: 'qtcrop'
     qml: 'ui.qml'
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/crop-circle/12838/1'
 
     keyframes {
         allowAnimateIn: true

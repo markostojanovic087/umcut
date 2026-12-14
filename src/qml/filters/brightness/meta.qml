@@ -5,11 +5,12 @@ Metadata {
     type: Metadata.Filter
     name: qsTr("Brightness")
     mlt_service: "brightness"
-    keywords: qsTr('lightness value exposure', 'search keywords for the Brightness video filter') + ' brightness #yuv'
+    keywords: qsTr('lightness value exposure', 'search keywords for the Brightness video filter') + ' brightness #rgba #yuv #10bit #color'
     qml: "ui.qml"
     icon: 'icon.webp'
     isFavorite: true
     gpuAlt: "movit.opacity"
+    help: 'https://forum.shotcut.org/t/brightness/12832/1'
 
     keyframes {
         allowAnimateIn: true

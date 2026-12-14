@@ -13,24 +13,19 @@ confinement: classic
 
 apps:
   shotcut:
-    command: Shotcut.app/shotcut
+    command: ./shotcut
   ffmpeg:
-    command: Shotcut.app/ffmpeg
+    command: ./ffmpeg
   ffplay:
-    command: Shotcut.app/ffplay
+    command: ./ffplay
   ffprobe:
-    command: Shotcut.app/ffprobe
+    command: ./ffprobe
   melt:
-    command: Shotcut.app/melt
-  glaxnimate:
-    command: Shotcut.app/glaxnimate
+    command: ./melt
 
 parts:
   shotcut:
     plugin: dump
     source: '$FILENAME'
     source-type: tar
-    organize:
-      'Shotcut': './'
-      'Shotcut.app/lib/qt5/platformthemes/libqxdgdesktopportal.so': './'
     build-attributes: [no-patchelf]

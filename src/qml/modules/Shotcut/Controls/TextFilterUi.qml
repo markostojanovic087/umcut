@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -31,7 +31,8 @@ GridLayout {
     property string startValue: '_shotcut:startValue'
     property string middleValue: '_shotcut:middleValue'
     property string endValue: '_shotcut:endValue'
-    property var parameterList: [rectProperty, halignProperty, valignProperty, 'size', 'style', 'fgcolour', 'family', 'weight', 'olcolour', 'outline', 'bgcolour', 'pad', 'opacity', useFontSizeProperty]
+    property var parameterList: [rectProperty, halignProperty, valignProperty, 'size', 'style', 'underline', 'strikethrough', 'fgcolour', 'family', 'weight', 'olcolour', 'outline', 'bgcolour', 'pad', 'opacity', useFontSizeProperty]
+    property bool settingControls: false
 
     function updateFilterRect(position) {
         if (position !== null) {
@@ -74,17 +75,25 @@ GridLayout {
 
     function refreshFontButton() {
         var s = filter.get('family');
-        if (filter.getDouble('weight') > Font.Medium)
-            s += ' ' + qsTr('Bold');
-        if (filter.get('style') === 'italic')
-            s += ' ' + qsTr('Italic');
+        const style = filter.get('style');
+        if (style && style !== 'italic' && style !== 'normal') {
+            s += ' ' + style;
+        } else {
+            if (filter.getDouble('weight') > Font.Medium)
+                s += ' ' + qsTr('Bold');
+            if (style === 'italic')
+                s += ' ' + qsTr('Italic');
+        }
         if (parseInt(filter.get(useFontSizeProperty)))
             s += ' ' + getPointSize();
         fontButton.text = s;
     }
 
     function setControls() {
-        fontButton.text = filter.get('family');
+        const mltFamily = filter.get('family') || "";
+        const mltStyle = filter.get('style') || "";
+        const fontStyleName = (mltStyle && mltStyle !== 'italic' && mltStyle !== 'normal') ? mltStyle : "";
+        fontButton.text = mltFamily;
         outlineSpinner.value = filter.getDouble('outline');
         padSpinner.value = filter.getDouble('pad');
         var align = filter.get(halignProperty);
@@ -101,12 +110,17 @@ GridLayout {
             middleRadioButton.checked = true;
         else if (align === 'bottom')
             bottomRadioButton.checked = true;
+        settingControls = true;
         fontDialog.selectedFont = Qt.font({
-            "family": filter.get('family'),
+            "family": mltFamily,
+            "styleName": fontStyleName,
             "pointSize": getPointSize(),
-            "italic": filter.get('style') === 'italic',
-            "weight": filter.getDouble('weight')
+            "italic": mltStyle === 'italic',
+            "weight": filter.getDouble('weight'),
+            "underline": filter.getDouble('underline'),
+            "strikeout": filter.getDouble('strikethrough')
         });
+        settingControls = false;
         fontSizeCheckBox.checked = parseInt(filter.get(useFontSizeProperty));
         refreshFontButton();
         setKeyframedControls();
@@ -242,20 +256,35 @@ GridLayout {
                 id: fontDialog
 
                 property string fontFamily: ''
+                property string fontStyle: ''
+                readonly property var stdStyles: ['', 'regular', 'bold', 'italic', 'bold italic', 'oblique', 'bold oblique']
 
                 onSelectedFontChanged: {
+                    if (settingControls)
+                        return;
+                    const styleName = selectedFont.styleName;
+                    if (styleName && !stdStyles.includes(styleName.toLowerCase())) {
+                        filter.set('style', styleName);
+                    } else {
+                        filter.set('style', selectedFont.italic ? 'italic' : 'normal');
+                    }
                     filter.set('family', selectedFont.family);
                     filter.set('weight', selectedFont.weight);
-                    filter.set('style', selectedFont.italic ? 'italic' : 'normal');
+                    filter.set('underline', selectedFont.underline);
+                    filter.set('strikethrough', selectedFont.strikeout);
                     if (parseInt(filter.get(useFontSizeProperty))) {
                         filter.set('size', selectedFont.pixelSize);
                         filter.set(pointSizeProperty, selectedFont.pointSize);
                     }
                     refreshFontButton();
                 }
-                onAccepted: fontFamily = selectedFont.family
+                onAccepted: {
+                    fontFamily = selectedFont.family;
+                    fontStyle = filter.get('style');
+                }
                 onRejected: {
                     filter.set('family', fontFamily);
+                    filter.set('style', fontStyle);
                     refreshFontButton();
                 }
             }

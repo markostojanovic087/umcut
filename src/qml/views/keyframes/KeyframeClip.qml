@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2025 Meltytech, LLC
+ * Copyright (c) 2016-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -29,8 +29,8 @@ Rectangle {
     property int outPoint: 0
     property int clipDuration: outPoint - inPoint + 1
     property bool isBlank: false
-    property bool isAudio: false
-    property var audioLevels
+    property bool isAudio: producer.isAudio
+    property bool isAdjustment: producer.isAdjustment
     property int animateIn: 0
     property int animateOut: 0
     property int trackIndex: 0
@@ -43,6 +43,7 @@ Rectangle {
     property double speed: 1
     property bool inThumbnailVisible: true
     property bool outThumbnailVisible: true
+    readonly property bool hasAudio: parseInt(producer.audioIndex) > -1 || producer.audioIndex === 'all'
 
     signal trimmingIn(var clip, real delta, var mouse)
     signal trimmedIn(var clip)
@@ -51,15 +52,19 @@ Rectangle {
     signal rightClicked
 
     function getColor() {
-        return isAudio ? 'darkseagreen' : root.shotcutBlue;
+        return isAudio ? 'darkseagreen' : isAdjustment ? root.adjustmentClipColor : root.shotcutBlue;
     }
 
     function generateWaveform() {
         // This is needed to make the model have the correct count.
         // Model as a property expression is not working in all cases.
         waveformRepeater.model = Math.ceil(waveform.innerWidth / waveform.maxWidth);
-        for (var i = 0; i < waveformRepeater.count; i++)
-            waveformRepeater.itemAt(0).update();
+        for (let i = 0; i < waveformRepeater.count; i++) {
+            var item = waveformRepeater.itemAt(i);
+            if (item.producer !== producer)
+                item.producer = producer;
+            item.update();
+        }
     }
 
     function imagePath(time) {
@@ -67,11 +72,10 @@ Rectangle {
     }
 
     width: clipDuration * timeScale
-    border.color: selected ? 'red' : 'black'
+    border.color: selected ? application.playheadColor : 'black'
     border.width: 1
     clip: true
     opacity: isBlank ? 0.5 : 1
-    onAudioLevelsChanged: generateWaveform()
     states: [
         State {
             name: 'normal'
@@ -115,7 +119,7 @@ Rectangle {
     Image {
         id: outThumbnail
 
-        visible: settings.timelineShowThumbnails && outThumbnailVisible && metadata !== null && parent.height > 20 && x > inThumbnail.width
+        visible: !isAdjustment && settings.timelineShowThumbnails && outThumbnailVisible && metadata !== null && parent.height > 20 && x > inThumbnail.width
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.topMargin: parent.border.width
@@ -130,7 +134,7 @@ Rectangle {
     Image {
         id: inThumbnail
 
-        visible: settings.timelineShowThumbnails && inThumbnailVisible && metadata !== null && parent.height > 20
+        visible: !isAdjustment && settings.timelineShowThumbnails && inThumbnailVisible && metadata !== null && parent.height > 20
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.topMargin: parent.border.width
@@ -147,7 +151,7 @@ Rectangle {
         property int maxWidth: Math.max(application.maxTextureSize / 2, 2048)
         property int innerWidth: clipRoot.width - clipRoot.border.width * 2
 
-        visible: settings.timelineShowWaveforms
+        visible: settings.timelineShowWaveforms && hasAudio
         height: (isAudio || parent.height <= 20) ? parent.height : parent.height / 2
         anchors.left: parent.left
         anchors.bottom: parent.bottom
@@ -160,10 +164,6 @@ Rectangle {
             model: Math.ceil(waveform.innerWidth / waveform.maxWidth)
 
             Shotcut.TimelineWaveform {
-
-                // right edge
-                // left edge
-                // bottom edge
                 property int channels: 2
 
                 width: Math.min(waveform.innerWidth, waveform.maxWidth)
@@ -171,7 +171,6 @@ Rectangle {
                 fillColor: getColor()
                 inPoint: Math.round((clipRoot.inPoint + index * waveform.maxWidth / timeScale) * speed) * channels
                 outPoint: inPoint + Math.round(width / timeScale * speed) * channels
-                levels: audioLevels
                 active: ((clipRoot.x + x + width) > tracksFlickable.contentX) && ((clipRoot.x + x) < tracksFlickable.contentX + tracksFlickable.width) && ((trackRoot.y + y + height) > tracksFlickable.contentY) && ((trackRoot.y + y) < tracksFlickable.contentY + tracksFlickable.height) // top edge
             }
         }
@@ -198,7 +197,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.topMargin: parent.border.width
-        anchors.leftMargin: parent.border.width + ((isAudio || !settings.timelineShowThumbnails) ? 0 : inThumbnail.width)
+        anchors.leftMargin: parent.border.width + ((isAudio || isAdjustment || !settings.timelineShowThumbnails) ? 0 : inThumbnail.width)
         width: label.width + 2
         height: label.height
     }
@@ -215,7 +214,7 @@ Rectangle {
             top: parent.top
             left: parent.left
             topMargin: parent.border.width + 1
-            leftMargin: parent.border.width + ((isAudio || !settings.timelineShowThumbnails) ? 0 : inThumbnail.width) + 1
+            leftMargin: parent.border.width + ((isAudio || isAdjustment || !settings.timelineShowThumbnails) ? 0 : inThumbnail.width) + 1
         }
     }
 
@@ -556,5 +555,13 @@ Rectangle {
             position: 1
             color: getColor()
         }
+    }
+
+    Connections {
+        function onAudioLevelsChanged() {
+            generateWaveform();
+        }
+
+        target: producer
     }
 }

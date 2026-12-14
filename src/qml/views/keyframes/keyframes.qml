@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017-2024 Meltytech, LLC
+ * Copyright (c) 2017-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,6 +18,7 @@ import "Keyframes.js" as Logic
 import QtQml.Models
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Window
 import org.shotcut.qml as Shotcut
 import Shotcut.Controls as Shotcut
 
@@ -30,6 +31,7 @@ Rectangle {
     property color selectedTrackColor: Qt.rgba(0.8, 0.8, 0, 0.3)
     property bool stopScrolling: false
     property color shotcutBlue: Qt.rgba(23 / 255, 92 / 255, 118 / 255, 1)
+    property color adjustmentClipColor: Qt.rgba(92 / 255, 72 / 255, 23 / 255, 1)
     property double timeScale: keyframes.timeScale
     property var selection: []
     property alias paramRepeater: parametersRepeater
@@ -37,6 +39,11 @@ Rectangle {
     signal rightClicked
     signal keyframeRightClicked
     signal clipRightClicked
+
+    function snapToDevicePixel(value) {
+        var dpr = Screen.devicePixelRatio;
+        return Math.round(value * dpr) / dpr;
+    }
 
     function redrawWaveforms() {
         Logic.scrollIfNeeded(settings.timelineScrolling === Shotcut.Settings.CenterPlayhead);
@@ -52,10 +59,19 @@ Rectangle {
         var before = timeScale;
         if (isNaN(value))
             value = 0;
+        var playheadVisualX = producer.position * before - tracksFlickable.contentX;
+        var playheadWasVisible = playheadVisualX >= 0 && playheadVisualX <= tracksFlickable.width;
         keyframes.timeScale = Math.pow(value, 3) + 0.01;
-        tracksFlickable.contentX = Logic.clamp((targetX * timeScale / before) - offset, 0, Logic.scrollMax().x);
-        if (settings.timelineScrollZoom && settings.timelineScrolling !== Shotcut.Settings.CenterPlayhead)
-            scrollZoomTimer.restart();
+        if (settings.timelineScrolling !== Shotcut.Settings.CenterPlayhead) {
+            if (settings.timelineScrollZoom) {
+                if (playheadWasVisible)
+                    tracksFlickable.contentX = Logic.clamp(producer.position * timeScale - playheadVisualX, 0, Logic.scrollMax().x);
+                else
+                    scrollZoomTimer.restart();
+            } else {
+                tracksFlickable.contentX = Logic.clamp((targetX * timeScale / before) - offset, 0, Logic.scrollMax().x);
+            }
+        }
     }
 
     function adjustZoom(by, targetX) {
@@ -88,7 +104,9 @@ Rectangle {
 
         interval: 100
         onTriggered: {
-            Logic.scrollIfNeeded(false);
+            let playheadX = producer.position * timeScale;
+            if (playheadX < tracksFlickable.contentX || playheadX > tracksFlickable.contentX + tracksFlickable.width)
+                Logic.scrollIfNeeded(false);
         }
     }
 
@@ -161,6 +179,7 @@ Rectangle {
                             trackName: model.name
                             delegateIndex: index
                             isCurve: model.isCurve
+                            isLoop: model.isLoop
                             width: headerWidth
                             height: Logic.trackHeight(isCurve)
                             current: index === currentTrack
@@ -173,7 +192,7 @@ Rectangle {
                 Rectangle {
                     // thin dividing line between headers and tracks
                     visible: metadata !== null
-                    color: activePalette.windowText
+                    color: activePalette.base
                     width: 1
                     x: parent.x + parent.width
                     anchors.top: parent.top
@@ -368,12 +387,12 @@ Rectangle {
                                         mltService: producer.mlt_service
                                         inPoint: producer.in
                                         outPoint: filter !== null ? filter.in - 1 : 0
-                                        audioLevels: producer.audioLevels
                                         height: trackRoot.height
                                         hash: producer.hash
                                         speed: producer.speed
                                         outThumbnailVisible: false
                                         onRightClicked: root.clipRightClicked()
+                                        onOutPointChanged: generateWaveform()
                                     }
 
                                     KeyframeClip {
@@ -387,7 +406,6 @@ Rectangle {
                                         outPoint: filter !== null ? filter.out : 0
                                         animateIn: filter !== null ? filter.animateIn : 0
                                         animateOut: filter !== null ? filter.animateOut : 0
-                                        audioLevels: producer.audioLevels
                                         height: trackRoot.height
                                         hash: producer.hash
                                         speed: producer.speed
@@ -429,12 +447,12 @@ Rectangle {
                                         mltService: producer.mlt_service
                                         inPoint: filter !== null ? filter.out + 1 : 0
                                         outPoint: producer.out
-                                        audioLevels: producer.audioLevels
                                         height: trackRoot.height
                                         hash: producer.hash
                                         speed: producer.speed
                                         inThumbnailVisible: false
                                         onRightClicked: root.clipRightClicked()
+                                        onInPointChanged: generateWaveform()
                                     }
                                 }
                             }
@@ -474,18 +492,26 @@ Rectangle {
                 id: cursor
 
                 visible: producer.position > -1 && metadata !== null
-                color: activePalette.text
-                width: 1
+                color: application.playheadColor
+                width: root.snapToDevicePixel(1)
                 height: root.height - horizontalScrollBar.height
-                x: producer.position * timeScale - tracksFlickable.contentX
+                x: root.snapToDevicePixel(producer.position * timeScale - tracksFlickable.contentX)
                 y: 0
+
+                Rectangle {
+                    width: root.snapToDevicePixel(0.5)
+                    height: parent.height
+                    color: "black"
+                    x: parent.width
+                    opacity: 0.5
+                }
             }
 
             Shotcut.TimelinePlayhead {
                 id: playhead
 
                 visible: producer.position > -1 && metadata !== null
-                x: producer.position * timeScale - tracksFlickable.contentX - width / 2
+                x: root.snapToDevicePixel(producer.position * timeScale - tracksFlickable.contentX) - width / 2
                 y: 0
                 width: 16
                 height: 8
@@ -499,10 +525,11 @@ Rectangle {
         property alias text: bubbleHelpLabel.text
 
         function show(text) {
-            var point = application.mousePos;
-            point = parent.mapFromGlobal(point.x, point.y);
-            bubbleHelp.x = point.x + 20;
-            bubbleHelp.y = Math.max(point.y - 20, 0);
+            const mouse = application.mousePos;
+            // QQuickItem.mapFromGlobal() ignores the QQuickWidget offset in Qt 6.12, but mapToGlobal() does not.
+            const origin = parent.mapToGlobal(0, 0);
+            bubbleHelp.x = mouse.x - origin.x + 20;
+            bubbleHelp.y = Math.max(mouse.y - origin.y - 20, 0);
             bubbleHelp.text = text;
             if (bubbleHelp.state !== 'visible')
                 bubbleHelp.state = 'visible';
@@ -573,9 +600,14 @@ Rectangle {
         model: parameters
 
         KeyframeParameter {
+            id: parameterItem
+
             rootIndex: parameterDelegateModel.modelIndex(index)
             width: producer.duration * timeScale
+            viewportStart: parameterItem.mapFromItem(tracksFlickable.contentItem, tracksFlickable.contentX, 0).x
+            viewportEnd: parameterItem.mapFromItem(tracksFlickable.contentItem, tracksFlickable.contentX + tracksFlickable.width, 0).x
             isCurve: model.isCurve
+            isLoop: model.isLoop
             minimum: model.minimum
             maximum: model.maximum
             height: Logic.trackHeight(model.isCurve)

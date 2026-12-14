@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2025 Meltytech, LLC
+ * Copyright (c) 2012-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,6 +21,7 @@
 #include "database.h"
 #include "mainwindow.h"
 #include "proxymanager.h"
+#include "qmltypes/qmlapplication.h"
 #include "settings.h"
 #include "shotcut_mlt_properties.h"
 #include "util.h"
@@ -81,11 +82,16 @@ public:
                 m_tempProducer = new Mlt::Producer(m_profile,
                                                    service.toUtf8().constData(),
                                                    "loader-nogl");
-            } else if (!Settings.playerGPU() || (service != "xml-nogl" && service != "consumer")) {
-                LOG_DEBUG() << service << m_producer.get("resource");
+            } else if (!Settings.isMovit() || (service != "xml-nogl" && service != "consumer")) {
+                const char *rawResource = m_producer.get("resource");
+                const QString resource = service == "avformat"
+                                             ? Util::softwareDecodeResource(
+                                                 QString::fromUtf8(rawResource ? rawResource : ""))
+                                             : QString::fromUtf8(rawResource ? rawResource : "");
+                LOG_DEBUG() << service << resource;
                 m_tempProducer = new Mlt::Producer(m_profile,
                                                    service.toUtf8().constData(),
-                                                   m_producer.get("resource"));
+                                                   resource.toUtf8().constData());
             }
             if (m_tempProducer && m_tempProducer->is_valid()) {
                 Mlt::Filter scaler(m_profile, "swscale");
@@ -254,17 +260,7 @@ QVariant PlaylistModel::data(const QModelIndex &index, int role) const
             if (role == Qt::DisplayRole) {
                 // Prefer caption for display
                 if (info->producer && info->producer->is_valid()) {
-                    result = info->producer->get(kShotcutCaptionProperty);
-                    if (result.isEmpty()) {
-                        result = Util::baseName(ProxyManager::resource(*info->producer));
-                        if (!::qstrcmp(info->producer->get("mlt_service"), "timewarp")) {
-                            double speed = ::qAbs(info->producer->get_double("warp_speed"));
-                            result = QStringLiteral("%1 (%2x)").arg(result).arg(speed);
-                        }
-                    }
-                    if (result == "<producer>") {
-                        result = QString::fromUtf8(info->producer->get("mlt_service"));
-                    }
+                    result = Util::clipDisplayName(info->producer);
                     if (info->producer->get_int(kIsProxyProperty)) {
                         result.append("\n" + tr("(PROXY)"));
                     }
@@ -372,7 +368,7 @@ QVariant PlaylistModel::data(const QModelIndex &index, int role) const
                     painter.drawImage(rect, *thumb);
                 }
                 if (parent.is_valid() && parent.get_int(kPlaylistIndexProperty) == index.row() + 1) {
-                    QPen pen(Qt::red);
+                    QPen pen(QmlApplication::playheadColor());
                     pen.setWidthF(1.5 * MAIN.devicePixelRatioF());
                     painter.setPen(pen);
                     rect.setX(0);
@@ -735,7 +731,9 @@ void PlaylistModel::load()
     }
     // do not let opening a clip change the profile!
     MLT.profile().set_explicit(true);
-    if (Settings.playerGPU() && Settings.playlistThumbnails() != "hidden")
+    if (m_playlist->property_exists(kShotcutColorTransfer))
+        MLT.setColorTrc(QString::fromLatin1(m_playlist->get(kShotcutColorTransfer)));
+    if (Settings.isMovit() && Settings.playlistThumbnails() != "hidden")
         refreshThumbnails();
     emit loaded();
 }
@@ -871,6 +869,7 @@ void PlaylistModel::createIfNeeded()
         m_playlist = new Mlt::Playlist(MLT.profile());
         // do not let opening a clip change the profile!
         MLT.profile().set_explicit(true);
+        m_playlist->set(kShotcutColorTransfer, MLT.colorTrc().toLatin1().constData());
         emit created();
     }
 }
@@ -924,7 +923,8 @@ void PlaylistModel::setPlaylist(Mlt::Playlist &playlist)
         }
         // do not let opening a clip change the profile!
         MLT.profile().set_explicit(true);
-        if (Settings.playerGPU() && Settings.playlistThumbnails() != "hidden")
+        m_playlist->set(kShotcutColorTransfer, MLT.colorTrc().toLatin1().constData());
+        if (Settings.isMovit() && Settings.playlistThumbnails() != "hidden")
             refreshThumbnails();
         emit loaded();
     }
@@ -937,7 +937,7 @@ void PlaylistModel::setInOut(int row, int in, int out)
     bool inChanged = false, outChanged = false;
     QScopedPointer<Mlt::ClipInfo> info(m_playlist->clip_info(row));
     if (info && info->producer && info->producer->is_valid()) {
-        if (MLT.producer()->get_producer() == info->producer->get_producer()) {
+        if (MLT.producer() && MLT.producer()->get_producer() == info->producer->get_producer()) {
             inChanged = info->frame_in != in;
             outChanged = info->frame_out != out;
         }

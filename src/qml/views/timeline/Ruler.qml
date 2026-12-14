@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,6 +23,11 @@ Rectangle {
 
     property real timeScale: 1
     readonly property real intervalFrames: profile.fps * ((timeScale > 5) ? 1 : (5 * Math.max(1, Math.floor(1.5 / timeScale))))
+    readonly property real tickSpacing: intervalFrames * timeScale
+    // Clamp to rulerTop.width (the actual timeline content width) so ticks do not render past the end of an empty/short timeline.
+    readonly property real tickAreaEnd: Math.min(tracksFlickable.contentX + tracksFlickable.width + tickSpacing * 3, rulerTop.width)
+    readonly property int firstTick: tickSpacing > 0 ? Math.max(0, Math.floor(tracksFlickable.contentX / tickSpacing) - 1) : 0
+    readonly property int tickCount: (tickSpacing > 0 && tickAreaEnd > firstTick * tickSpacing) ? Math.ceil((tickAreaEnd - firstTick * tickSpacing) / tickSpacing) : 0
 
     signal editMarkerRequested(int index)
     signal deleteMarkerRequested(int index)
@@ -30,24 +35,20 @@ Rectangle {
     height: 28
     color: activePalette.base
 
-    Timer {
-        id: updateTimer
-        interval: 100
-        onTriggered: repeater.model = Math.round(width / intervalFrames / timeScale)
-    }
-
     Repeater {
         id: repeater
 
+        model: rulerTop.tickCount
+
         Rectangle {
+            readonly property int tickIndex: index + rulerTop.firstTick
 
             // right edge
             anchors.bottom: rulerTop.bottom
             height: 18
             width: 1
             color: activePalette.windowText
-            x: index * intervalFrames * timeScale
-            visible: ((x + width) > tracksFlickable.contentX) && (x < tracksFlickable.contentX + tracksFlickable.width) // left edge
+            x: tickIndex * rulerTop.tickSpacing
 
             Label {
                 anchors.left: parent.right
@@ -55,7 +56,7 @@ Rectangle {
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 2
                 color: activePalette.windowText
-                text: application.clockFromFrames(index * intervalFrames + 2).substr(0, 8)
+                text: application.clockFromFrames(parent.tickIndex * rulerTop.intervalFrames + 2).substr(0, 8)
             }
         }
     }
@@ -86,7 +87,7 @@ Rectangle {
                 msg += "<br>" + application.timeFromFrames(start);
             } else {
                 msg += "<br>" + application.timeFromFrames(start) + " - " + application.timeFromFrames(end);
-                msg += "<br>" + application.timeFromFrames(end - start + 1);
+                msg += "<br>" + application.timeFromFrames(end - start);
             }
             msg += "</center>";
             bubbleHelp.show(msg);
@@ -97,17 +98,17 @@ Rectangle {
             function getSnapPosition(position) {
                 if (!settings.timelineSnap)
                     return position;
-                var SNAP = 10;
+                const SNAP = 10;
                 // Snap to clips on tracks.
-                var timeline = root;
-                for (var j = 0; j < timeline.trackCount; j++) {
-                    var track = timeline.trackAt(j);
-                    for (var i = 0; i < track.clipCount; i++) {
-                        var item = track.clipAt(i);
+                const timelineRoot = root;
+                for (let j = 0; j < timelineRoot.trackCount; j++) {
+                    const track = timelineRoot.trackAt(j);
+                    for (let i = 0; i < track.clipCount; i++) {
+                        const item = track.clipAt(i);
                         if (item.isBlank)
                             continue;
-                        var itemLeft = item.x;
-                        var itemRight = itemLeft + item.width;
+                        const itemLeft = item.clipPx;
+                        const itemRight = itemLeft + item.clipPxW;
                         if (position > itemLeft - SNAP && position < itemLeft + SNAP)
                             return itemLeft;
                         else if (position > itemRight - SNAP && position < itemRight + SNAP)
@@ -116,8 +117,8 @@ Rectangle {
                             continue;
                     }
                 }
-                // Snap around cursor/playhead.
-                var cursorX = tracksFlickable.contentX + cursor.x;
+                // Snap around cursor/playhead using its exact frame position.
+                const cursorX = timeline.position * multitrack.scaleFactor;
                 if (position > cursorX - SNAP && position < cursorX + SNAP)
                     return cursorX;
                 return position;
@@ -126,22 +127,12 @@ Rectangle {
     }
 
     Connections {
-        function onProfileChanged() {
-            updateTimer.restart();
+        function onTimeFormatChanged() {
+            const m = repeater.model;
+            repeater.model = 0;
+            repeater.model = m;
         }
 
-        target: profile
-    }
-
-    Connections {
-        function onDurationChanged() {
-            updateTimer.restart();
-        }
-
-        function onScaleFactorChanged() {
-            updateTimer.restart();
-        }
-
-        target: multitrack
+        target: settings
     }
 }

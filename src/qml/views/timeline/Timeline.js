@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2023 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -15,7 +15,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-function scrollIfNeeded(center, continouous) {
+function scrollIfNeeded(center, continuous) {
     let x = timeline.position * multitrack.scaleFactor;
     if (!tracksFlickable) return;
     if (center) {
@@ -26,7 +26,7 @@ function scrollIfNeeded(center, continouous) {
         else if (x < tracksFlickable.contentX + tracksFlickable.width * 0.5)
             tracksFlickable.contentX = x - tracksFlickable.width * 0.5;
     } else if (tracksContainer.width > tracksFlickable.width) {
-        if (continouous) {
+        if (continuous) {
             if (x > tracksFlickable.contentX + tracksFlickable.width - 50)
                 tracksFlickable.contentX = x - tracksFlickable.width + 50;
             else if (x < 50)
@@ -39,12 +39,14 @@ function scrollIfNeeded(center, continouous) {
             let pageCount = Math.floor((x - leftLimit)/(tracksFlickable.width - 100))
             tracksFlickable.contentX = Math.max(tracksFlickable.contentX + pageCount*(tracksFlickable.width - 100), 0);
         }
+    } else {
+        tracksFlickable.contentX = 0;
     }
 }
 
 function dragging(pos, duration) {
     if (tracksRepeater.count > 0) {
-        let headerHeight = ruler.height
+        let headerHeight = ruler.height + subtitleBar.height
         let i = 0;
         dropTarget.x = pos.x
         dropTarget.width = duration * multitrack.scaleFactor
@@ -110,8 +112,8 @@ function acceptDrop(xml) {
     timeline.handleDrop(timeline.currentTrack, position, xml)
 }
 
-function trackHeight(isAudio) {
-    return isAudio? Math.max(20, multitrack.trackHeight) : multitrack.trackHeight * 2
+function trackHeight() {
+    return multitrack.trackHeight * 2;
 }
 
 function clamp(x, minimum, maximum) {
@@ -129,7 +131,7 @@ function onMouseWheel(wheel) {
     if ((wheel.modifiers === Qt.ControlModifier) || (wheel.modifiers === Qt.ShiftModifier)) {
         // Zoom
         if (wheel.modifiers & Qt.ControlModifier) {
-            adjustZoom(wheel.angleDelta.y / 2000, wheel.x)
+            adjustZoom(wheel.angleDelta.y / 2000, tracksFlickable.contentX + wheel.x)
         }
         if (wheel.modifiers & Qt.ShiftModifier) {
             n = (application.OS === 'macOS')? wheel.angleDelta.x : wheel.angleDelta.y
@@ -231,6 +233,22 @@ function selectClips() {
                         result.push(Qt.point(clipIndex, trackIndex));
                 }
             }
+        }
+    }
+    // Expand the rectangle selection to include all members of any partly-selected group.
+    for (let i = 0; i < result.length; i++) {
+        const groupClips = timeline.getGroupForClip(result[i].y, result[i].x)
+        for (let j = 0; j < groupClips.length; j++) {
+            const pt = groupClips[j]
+            let found = false
+            for (let k = 0; k < result.length; k++) {
+                if (result[k].x === pt.x && result[k].y === pt.y) {
+                    found = true
+                    break
+                }
+            }
+            if (!found)
+                result.push(pt)
         }
     }
     if (result.length > 0)

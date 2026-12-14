@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2024 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -29,6 +29,8 @@
 #include "util.h"
 
 #include <QMetaObject>
+#include <QSet>
+#include <QUuid>
 
 namespace Timeline {
 
@@ -80,6 +82,56 @@ int getUniqueGroupNumber(MultitrackModel &model)
     return 0;
 }
 
+Mlt::Transition *getMixTransitionByTrackIndex(int trackIndex)
+{
+    if (!MLT.isMultitrack() || !MLT.producer() || !MLT.producer()->is_valid())
+        return nullptr;
+
+    Mlt::Tractor tractor(*MLT.producer());
+    if (!tractor.is_valid())
+        return nullptr;
+
+    QScopedPointer<Mlt::Service> service(tractor.producer());
+    while (service && service->is_valid()) {
+        if (service->type() == mlt_service_transition_type) {
+            Mlt::Transition transition((mlt_transition) service->get_service());
+            if (QString::fromLatin1(transition.get("mlt_service")) == QStringLiteral("mix")
+                && transition.get_b_track() == trackIndex) {
+                return new Mlt::Transition(transition);
+            }
+        }
+        service.reset(service->producer());
+    }
+
+    return nullptr;
+}
+
+// Restore a moved/restored clip's tracked identity after overwrite()/insert()/moveClip() made a
+// fresh cut, so undo can find it by uuid again. Keyed on the parent producer uuid: that is what the
+// rest of this branch and the whole-track snapshot restore (the undo fallback) preserve.
+static void applyMovedClipIdentity(
+    MultitrackModel &model, int trackIndex, int start, const QUuid &uuid, int group)
+{
+    int clipIndex = model.clipIndex(trackIndex, start);
+    auto info = model.getClipInfo(trackIndex, clipIndex);
+    if (info && info->producer)
+        MLT.setUuid(*info->producer, uuid);
+    model.setClipGroup(trackIndex, start, group);
+}
+
+// Re-wire mix transitions (and mix_in/mix_out) around a clip that was just put back.
+static void reconnectTransitionsAround(MultitrackModel &model, int trackIndex, int start)
+{
+    model.relinkTransitions(trackIndex, model.clipIndex(trackIndex, start));
+}
+
+// A tractor entry (transition) reinserted as a plain producer needs its type reset first.
+static void prepareRestoredProducer(Mlt::Producer &producer)
+{
+    if (producer.type() == mlt_service_tractor_type)
+        producer.set("mlt_type", "mlt_producer");
+}
+
 AppendCommand::AppendCommand(MultitrackModel &model,
                              int trackIndex,
                              const QString &xml,
@@ -95,13 +147,16 @@ AppendCommand::AppendCommand(MultitrackModel &model,
     , m_seek(seek)
 {
     setText(QObject::tr("Append to track"));
+    m_undoHelper.setText(text());
 }
 
 void AppendCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex;
     LongUiTask longTask(QObject::tr("Append to Timeline"));
-    m_undoHelper.recordBeforeState();
+    // Append only adds at the end; SkipXML + one track avoids serializing every clip.
+    m_undoHelper.setHints(UndoHelper::SkipXML);
+    m_undoHelper.recordBeforeState({m_trackIndex});
     Mlt::Producer *producer = longTask.runAsync<Mlt::Producer *>(QObject::tr("Preparing"), [=]() {
         return deserializeProducer(m_xml);
     });
@@ -150,6 +205,8 @@ InsertCommand::InsertCommand(MultitrackModel &model,
                              int position,
                              const QString &xml,
                              bool seek,
+                             bool rippleAllTracks,
+                             bool rippleMarkers,
                              QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_model(model)
@@ -159,19 +216,53 @@ InsertCommand::InsertCommand(MultitrackModel &model,
     , m_xml(xml)
     , m_undoHelper(m_model)
     , m_seek(seek)
-    , m_rippleAllTracks(Settings.timelineRippleAllTracks())
-    , m_rippleMarkers(Settings.timelineRippleMarkers())
+    , m_rippleAllTracks(rippleAllTracks)
+    , m_rippleMarkers(rippleMarkers)
     , m_markersShift(0)
 {
     setText(QObject::tr("Insert into track"));
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.setText(text());
+}
+
+void InsertCommand::snapshotSplitDest()
+{
+    if (m_trackIndex < 0 || m_trackIndex >= m_model.trackList().size())
+        return;
+    int mltIndex = m_model.trackList().at(m_trackIndex).mlt_index;
+    QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(mltIndex));
+    if (!track || !track->is_valid())
+        return;
+    Mlt::Playlist playlist(*track);
+    // insertClip appends without splitting when position is at/after the end.
+    if (m_position >= playlist.get_playtime() - 1)
+        return;
+    int targetIndex = playlist.get_clip_index_at(m_position);
+    if (m_position <= playlist.clip_start(targetIndex) || playlist.is_blank(targetIndex))
+        return;
+    auto info = m_model.getClipInfo(m_trackIndex, targetIndex);
+    if (!info || !info->producer || !info->producer->is_valid() || !info->cut)
+        return;
+    m_splitDest.uuid = MLT.ensureHasUuid(*info->producer);
+    m_splitDest.xml = MLT.XML(info->producer, false);
+    m_splitDest.start = info->start;
+    m_splitDest.frame_in = info->frame_in;
+    m_splitDest.frame_out = info->frame_out;
+    m_splitDest.group = info->cut->property_exists(kShotcutGroupProperty)
+                            ? info->cut->get_int(kShotcutGroupProperty)
+                            : -1;
 }
 
 void InsertCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "position" << m_position;
     int shift = 0;
-    m_undoHelper.recordBeforeState();
+    // Ripple-all-tracks shifts clips on other tracks, which the fine-grained diff does not track
+    // across tracks; fall back to whole-track restore only then.
+    if (m_rippleAllTracks)
+        m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    if (m_uuids.empty())
+        snapshotSplitDest();
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
     Mlt::Producer clip(MLT.profile(), "xml-string", m_xml.toUtf8().constData());
     if (!clip.is_valid()) {
         LOG_ERROR() << "Invalid producer";
@@ -212,10 +303,62 @@ void InsertCommand::redo()
     }
 }
 
+void InsertCommand::restoreSplitDest()
+{
+    if (!m_splitDest.isValid())
+        return;
+    int rightTrack = -1;
+    int rightIndex = -1;
+    auto right = m_model.findClipByUuid(m_splitDest.uuid, rightTrack, rightIndex);
+    int leftIndex = m_model.clipIndex(m_trackIndex, m_splitDest.start);
+    if (right && rightIndex >= 0 && leftIndex >= 0) {
+        m_model.liftClip(m_trackIndex, qMax(leftIndex, rightIndex));
+        if (leftIndex != rightIndex)
+            m_model.liftClip(m_trackIndex, qMin(leftIndex, rightIndex));
+    }
+    Mlt::Producer restored(MLT.profile(), "xml-string", m_splitDest.xml.toUtf8().constData());
+    if (!restored.is_valid()) {
+        LOG_ERROR() << "Failed to restore split clip" << m_splitDest.uuid.toString();
+        return;
+    }
+    if (restored.type() == mlt_service_tractor_type)
+        restored.set("mlt_type", "mlt_producer");
+    restored.set_in_and_out(m_splitDest.frame_in, m_splitDest.frame_out);
+    MLT.setUuid(restored, m_splitDest.uuid);
+    m_model.overwrite(m_trackIndex, restored, m_splitDest.start, false);
+    m_model.setClipGroup(m_trackIndex, m_splitDest.start, m_splitDest.group);
+    m_model.relinkTransitions(m_trackIndex, m_model.clipIndex(m_trackIndex, m_splitDest.start));
+}
+
+bool InsertCommand::undoByRemovingInserted()
+{
+    if (m_uuids.isEmpty())
+        return false;
+    for (const auto &uid : std::as_const(m_uuids)) {
+        int trackIndex = -1;
+        int clipIndex = -1;
+        if (!m_model.findClipByUuid(uid, trackIndex, clipIndex))
+            return false;
+    }
+    for (int i = m_uuids.size() - 1; i >= 0; --i) {
+        int trackIndex = -1;
+        int clipIndex = -1;
+        if (!m_model.findClipByUuid(m_uuids[i], trackIndex, clipIndex)) {
+            LOG_ERROR() << "Unable to find inserted clip to undo" << m_uuids[i].toString();
+            continue;
+        }
+        m_model.removeClip(trackIndex, clipIndex, m_rippleAllTracks);
+    }
+    if (m_splitDest.isValid())
+        restoreSplitDest();
+    return true;
+}
+
 void InsertCommand::undo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "position" << m_position;
-    m_undoHelper.undoChanges();
+    if (m_rippleAllTracks || !undoByRemovingInserted())
+        m_undoHelper.undoChanges();
     if (m_rippleMarkers && m_markersShift > 0) {
         m_markersModel.doShift(m_position + m_markersShift, -m_markersShift);
     }
@@ -236,14 +379,31 @@ OverwriteCommand::OverwriteCommand(MultitrackModel &model,
     , m_seek(seek)
 {
     setText(QObject::tr("Overwrite onto track"));
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.setText(text());
 }
 
 void OverwriteCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "position" << m_position;
-    m_undoHelper.recordBeforeState();
     Mlt::Producer clip(MLT.profile(), "xml-string", m_xml.toUtf8().constData());
+    // Snapshot the clips the overwrite replaces or splits so undo restores them cheaply.
+    if (clip.is_valid()) {
+        auto mlt_index = m_model.trackList().at(m_trackIndex).mlt_index;
+        QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(mlt_index));
+        if (track && track->is_valid()) {
+            Mlt::Playlist playlist(*track);
+            int first = qMax(0, playlist.get_clip_index_at(m_position));
+            int last = playlist.get_clip_index_at(m_position + clip.get_playtime() - 1);
+            if (last < 0)
+                last = playlist.count() - 1;
+            for (int idx = first; idx <= last && idx < playlist.count(); ++idx) {
+                QScopedPointer<Mlt::Producer> c(playlist.get_clip(idx));
+                if (c && c->is_valid() && !c->is_blank())
+                    m_undoHelper.storeXmlForClip(MLT.ensureHasUuid(c->parent()));
+            }
+        }
+    }
+    m_undoHelper.recordBeforeState({m_trackIndex});
     if (m_uuids.empty()) {
         m_uuids = getProducerUuids(&clip);
     }
@@ -285,13 +445,17 @@ LiftCommand::LiftCommand(MultitrackModel &model, int trackIndex, int clipIndex, 
     , m_undoHelper(m_model)
 {
     setText(QObject::tr("Lift from track"));
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.setText(text());
 }
 
 void LiftCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
-    m_undoHelper.recordBeforeState();
+    if (auto info = m_model.getClipInfo(m_trackIndex, m_clipIndex)) {
+        if (info->producer && info->producer->is_valid())
+            m_undoHelper.storeXmlForClip(MLT.ensureHasUuid(*info->producer));
+    }
+    m_undoHelper.recordBeforeState({m_trackIndex});
     m_model.liftClip(m_trackIndex, m_clipIndex);
     m_undoHelper.recordAfterState();
 }
@@ -306,6 +470,8 @@ RemoveCommand::RemoveCommand(MultitrackModel &model,
                              MarkersModel &markersModel,
                              int trackIndex,
                              int clipIndex,
+                             bool rippleAllTracks,
+                             bool rippleMarkers,
                              QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_model(model)
@@ -313,13 +479,13 @@ RemoveCommand::RemoveCommand(MultitrackModel &model,
     , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
     , m_clipIndex(clipIndex)
     , m_undoHelper(m_model)
-    , m_rippleAllTracks(Settings.timelineRippleAllTracks())
-    , m_rippleMarkers(Settings.timelineRippleMarkers())
+    , m_rippleAllTracks(rippleAllTracks)
+    , m_rippleMarkers(rippleMarkers)
     , m_markerRemoveStart(-1)
     , m_markerRemoveEnd(-1)
 {
     setText(QObject::tr("Remove from track"));
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.setText(text());
 }
 
 void RemoveCommand::redo()
@@ -336,19 +502,19 @@ void RemoveCommand::redo()
             if (track && track->is_valid()) {
                 Mlt::Playlist playlist(*track);
                 m_markerRemoveStart = playlist.clip_start(m_clipIndex);
-                m_markerRemoveEnd = m_markerRemoveStart + playlist.clip_length(m_clipIndex) - 1;
+                m_markerRemoveEnd = m_markerRemoveStart + playlist.clip_length(m_clipIndex);
             }
         }
         if (m_markers.size() > 0 && m_markerRemoveStart >= 0) {
             QList<Markers::Marker> newMarkers = m_markers;
             for (int i = 0; i < newMarkers.size(); i++) {
                 Markers::Marker &marker = newMarkers[i];
-                if (marker.start >= m_markerRemoveStart && marker.start <= m_markerRemoveEnd) {
+                if (marker.start >= m_markerRemoveStart && marker.start < m_markerRemoveEnd) {
                     // This marker is in the removed segment. Remove it
                     newMarkers.removeAt(i);
                     i--;
                     markersModified = true;
-                } else if (marker.start > m_markerRemoveEnd) {
+                } else if (marker.start >= m_markerRemoveEnd) {
                     // This marker is after the removed segment. Shift it left
                     marker.start -= m_markerRemoveEnd - m_markerRemoveStart;
                     marker.end -= m_markerRemoveEnd - m_markerRemoveStart;
@@ -365,7 +531,12 @@ void RemoveCommand::redo()
         }
     }
 
-    m_undoHelper.recordBeforeState();
+    // Ripple-all-tracks can shift clips on any track, which the fine-grained diff does not
+    // track across tracks; fall back to whole-track restore only then.
+    if (m_rippleAllTracks) {
+        m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    }
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
     m_model.removeClip(m_trackIndex, m_clipIndex, m_rippleAllTracks);
     m_undoHelper.recordAfterState();
 }
@@ -508,6 +679,31 @@ void NameTrackCommand::undo()
     m_model.setTrackName(m_trackIndex, m_oldName);
 }
 
+ChangeTrackRoleCommand::ChangeTrackRoleCommand(MultitrackModel &model,
+                                               int trackIndex,
+                                               AudioTrackRole role,
+                                               QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_model(model)
+    , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
+    , m_role(role)
+    , m_oldRole(model.getTrackRole(trackIndex))
+{
+    setText(QObject::tr("Change track role"));
+}
+
+void ChangeTrackRoleCommand::redo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "role" << m_role;
+    m_model.setTrackRole(m_trackIndex, m_role);
+}
+
+void ChangeTrackRoleCommand::undo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "role" << m_oldRole;
+    m_model.setTrackRole(m_trackIndex, m_oldRole);
+}
+
 MergeCommand::MergeCommand(MultitrackModel &model,
                            int trackIndex,
                            int clipIndex,
@@ -519,12 +715,13 @@ MergeCommand::MergeCommand(MultitrackModel &model,
     , m_undoHelper(m_model)
 {
     setText(QObject::tr("Merge adjacent clips"));
+    m_undoHelper.setText(text());
 }
 
 void MergeCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipindex" << m_clipIndex;
-    m_undoHelper.recordBeforeState();
+    m_undoHelper.recordBeforeState({m_trackIndex});
     m_model.mergeClipWithNext(m_trackIndex, m_clipIndex, false);
     m_undoHelper.recordAfterState();
 }
@@ -541,7 +738,7 @@ MuteTrackCommand::MuteTrackCommand(MultitrackModel &model, int trackIndex, QUndo
     , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
     , m_oldValue(model.data(m_model.index(trackIndex), MultitrackModel::IsMuteRole).toBool())
 {
-    setText(QObject::tr("Toggle track mute"));
+    setText(m_oldValue ? QObject::tr("Unmute track") : QObject::tr("Mute track"));
 }
 
 void MuteTrackCommand::redo()
@@ -562,7 +759,7 @@ HideTrackCommand::HideTrackCommand(MultitrackModel &model, int trackIndex, QUndo
     , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
     , m_oldValue(model.data(m_model.index(trackIndex), MultitrackModel::IsHiddenRole).toBool())
 {
-    setText(QObject::tr("Toggle track hidden"));
+    setText(m_oldValue ? QObject::tr("Show track") : QObject::tr("Hide track"));
 }
 
 void HideTrackCommand::redo()
@@ -612,7 +809,7 @@ LockTrackCommand::LockTrackCommand(MultitrackModel &model,
     , m_value(value)
     , m_oldValue(model.data(m_model.index(trackIndex), MultitrackModel::IsLockedRole).toBool())
 {
-    setText(QObject::tr("Lock track"));
+    setText(value ? QObject::tr("Lock track") : QObject::tr("Unlock track"));
 }
 
 void LockTrackCommand::redo()
@@ -627,8 +824,13 @@ void LockTrackCommand::undo()
     m_model.setTrackLock(m_trackIndex, m_oldValue);
 }
 
-MoveClipCommand::MoveClipCommand(
-    TimelineDock &timeline, int trackDelta, int positionDelta, bool ripple, QUndoCommand *parent)
+MoveClipCommand::MoveClipCommand(TimelineDock &timeline,
+                                 int trackDelta,
+                                 int positionDelta,
+                                 bool ripple,
+                                 bool rippleAllTracks,
+                                 bool rippleMarkers,
+                                 QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_timeline(timeline)
     , m_model(*timeline.model())
@@ -636,14 +838,29 @@ MoveClipCommand::MoveClipCommand(
     , m_trackDelta(trackDelta)
     , m_positionDelta(positionDelta)
     , m_ripple(ripple)
-    , m_rippleAllTracks(Settings.timelineRippleAllTracks())
-    , m_rippleMarkers(Settings.timelineRippleMarkers())
+    , m_rippleAllTracks(rippleAllTracks)
+    , m_rippleMarkers(rippleMarkers)
     , m_undoHelper(m_model)
     , m_redo(false)
     , m_earliestStart(-1)
+    , m_markersModified(-1)
 {
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
-    m_undoHelper.recordBeforeState();
+    // recordBeforeState() is deferred to redo(), once addClip() has populated m_clips and a
+    // precise track scope can be computed instead of scanning the whole project.
+}
+
+QSet<int> MoveClipCommand::trackScope() const
+{
+    if (m_ripple && m_rippleAllTracks)
+        return QSet<int>(); // ripple can touch any unlocked track; fall back to all of them
+    QSet<int> scope;
+    int maxTrackIndex = qMax(int(m_model.trackList().size()) - 1, 0);
+    for (auto &clip : m_clips) {
+        scope << clip.trackIndex;
+        if (m_trackDelta)
+            scope << qBound(0, clip.trackIndex + m_trackDelta, maxTrackIndex);
+    }
+    return scope;
 }
 
 void MoveClipCommand::addClip(int trackIndex, int clipIndex)
@@ -662,6 +879,8 @@ void MoveClipCommand::addClip(int trackIndex, int clipIndex)
         if (info->cut->property_exists(kShotcutGroupProperty)) {
             saveInfo.group = info->cut->get_int(kShotcutGroupProperty);
         }
+        // Parent producer uuid: the whole-track snapshot restore (undo fallback) preserves this,
+        // where a cut uuid would be lost.
         saveInfo.uuid = MLT.ensureHasUuid(*info->producer);
         m_clips.insert(saveInfo.start, saveInfo);
     }
@@ -676,6 +895,13 @@ void MoveClipCommand::redo()
             setText(QObject::tr("Move %n timeline clips", nullptr, m_clips.size()));
         else
             setText(QObject::tr("Move timeline clip"));
+        m_undoHelper.setText(text());
+        // Ripple moves undo by restoring whole tracks from a snapshot, so capture it. Non-ripple
+        // moves undo by explicit inverse, so skip the costly whole-track XML serialization.
+        if (m_ripple) {
+            m_undoHelper.setHints(UndoHelper::RestoreTracks);
+            m_undoHelper.recordBeforeState(trackScope());
+        }
     }
     QList<QPoint> selection;
     if (!m_trackDelta && m_clips.size() == 1) {
@@ -687,25 +913,37 @@ void MoveClipCommand::redo()
             int newStart = m_clips.first().start + m_positionDelta;
             auto targetIndex = playlist.get_clip_index_at(newStart);
             auto clipIndex = m_clips.first().clipIndex;
-            if (targetIndex >= clipIndex || // pushing clips on same track
+            const bool resizeTransitionIn = !m_ripple
+                                            && m_model.resizeTransitionInByMoveValid(trackIndex,
+                                                                                     clipIndex,
+                                                                                     newStart);
+            if (resizeTransitionIn || targetIndex >= clipIndex || // pushing clips on same track
                 // pulling clips on same track
                 (playlist.is_blank_at(newStart) && targetIndex == clipIndex - 1)) {
                 bool done = true;
                 if (targetIndex == clipIndex && m_model.isTransition(playlist, clipIndex - 1)) {
                     // Increase duration of transition
+                    m_specialMove = GrowTransitionOut;
                     m_model.trimTransitionOut(trackIndex, clipIndex, m_positionDelta, true);
                     if (!m_ripple)
                         m_model.trimClipIn(trackIndex, clipIndex + 1, m_positionDelta, true, false);
                 } else if (m_ripple) {
-                    // Push or pull clips on the same track
+                    // Push or pull clips on the same track; moveClip() round-trips the producer
+                    // through XML and drops the uuid, so restamp it for undo lookup.
                     m_model.moveClip(trackIndex,
                                      trackIndex,
                                      clipIndex,
                                      newStart,
                                      m_ripple,
                                      m_rippleAllTracks);
-                } else if (m_model.isTransition(playlist, clipIndex + 1)) {
+                    applyMovedClipIdentity(m_model,
+                                           trackIndex,
+                                           newStart,
+                                           m_clips.first().uuid,
+                                           m_clips.first().group);
+                } else if (resizeTransitionIn) {
                     // Increase duration of transition
+                    m_specialMove = GrowTransitionIn;
                     m_model.trimTransitionIn(trackIndex, clipIndex, -m_positionDelta, true);
                     m_model.trimClipOut(trackIndex, clipIndex - 1, -m_positionDelta, true, false);
                 } else {
@@ -714,7 +952,8 @@ void MoveClipCommand::redo()
                 if (done) {
                     if (!m_redo) {
                         m_redo = true;
-                        m_undoHelper.recordAfterState();
+                        if (m_ripple)
+                            m_undoHelper.recordAfterState();
                     }
                     redoMarkers();
                     selection = m_timeline.uuidsToSelection(QVector<QUuid>()
@@ -725,6 +964,12 @@ void MoveClipCommand::redo()
             }
         }
     }
+
+    // Snapshot the dest clips this non-ripple drop will delete/split so undo restores them
+    // without rebuilding the whole track. After the transition-grow early-out so it saves only
+    // real overwrites.
+    if (!m_redo)
+        snapshotOverwritten();
 
     QVector<Mlt::Producer> producers;
     QVector<QUuid> uuids;
@@ -742,16 +987,21 @@ void MoveClipCommand::redo()
     }
 
     // Next, remove each clip
+    QSet<int> liftedTracks;
     for (auto &clip : m_clips) {
         // Need to look up each one by UUID because indexes will change as clips are removed and
         // some clips may be removed due to ripple.
         int trackIndex, clipIndex;
         auto info = m_model.findClipByUuid(clip.uuid, trackIndex, clipIndex);
         if (info && info->producer && info->producer->is_valid() && info->cut) {
-            if (m_ripple)
+            if (m_ripple) {
                 m_model.removeClip(trackIndex, clipIndex, m_rippleAllTracks);
-            else
-                m_model.liftClip(trackIndex, clipIndex);
+            } else {
+                // Defer consolidateBlanks: it is O(clips-on-track) per call, so consolidate
+                // each lifted track once after all lifts instead of once per clip.
+                m_model.liftClip(trackIndex, clipIndex, false);
+                liftedTracks.insert(trackIndex);
+            }
         } else {
             // This can happen with ripple since a clip my be removed due to ripple
             if (!m_ripple) {
@@ -760,6 +1010,8 @@ void MoveClipCommand::redo()
             }
         }
     }
+    for (int trackIndex : std::as_const(liftedTracks))
+        m_model.consolidateBlanks(trackIndex);
 
     // Finally, place each clip in the new location
     for (auto &clip : m_clips) {
@@ -781,36 +1033,47 @@ void MoveClipCommand::redo()
             int newClipIndex = m_model.clipIndex(newTrackIndex, newStart);
             auto clipInfo = m_model.getClipInfo(newTrackIndex, newClipIndex);
             if (clipInfo && clipInfo->cut) {
-                if (clip.group >= 0) {
-                    clipInfo->cut->set(kShotcutGroupProperty, clip.group);
-                    QModelIndex modelIndex = m_model.index(newClipIndex,
-                                                           0,
-                                                           m_model.index(newTrackIndex));
-                    emit m_model.dataChanged(modelIndex,
-                                             modelIndex,
-                                             QVector<int>() << MultitrackModel::GroupRole);
-                }
-                MLT.setUuid(*clipInfo->producer, clip.uuid);
+                applyMovedClipIdentity(m_model, newTrackIndex, newStart, clip.uuid, clip.group);
                 uuids << clip.uuid;
             }
         }
         producers.pop_front();
     }
 
+    captureGeneratedCuts();
+
     if (!m_redo) {
         m_redo = true;
-        m_undoHelper.recordAfterState();
+        if (m_ripple)
+            m_undoHelper.recordAfterState();
     }
     redoMarkers();
     selection = m_timeline.uuidsToSelection(uuids);
     m_timeline.setSelection(selection);
+    if (m_trackDelta && !selection.isEmpty())
+        m_timeline.setCurrentTrack(selection.first().y());
 }
 
 void MoveClipCommand::undo()
 {
     LOG_DEBUG() << "track delta" << m_trackDelta;
-    m_undoHelper.undoChanges();
-    if (m_rippleMarkers && m_markers.size() >= 0) {
+    // A transition grow is reversed in place (ripple-safe). A non-ripple move is reversed by
+    // reinserting clips at their original positions via its explicit inverse, which is
+    // authoritative — non-ripple moves record no whole-track snapshot. Ripple (and ripple-all)
+    // moves restore the whole tracks from the snapshot, which is also their failure fallback.
+    if (m_specialMove != NoSpecialMove) {
+        // Only a ripple special-move has a snapshot to fall back to; a non-ripple one does not.
+        if (!undoTransitionGrow() && m_ripple)
+            m_undoHelper.undoChanges();
+    } else if (m_ripple) {
+        m_undoHelper.undoChanges();
+    } else if (!undoExplicitMove()) {
+        // undoExplicitMove() aborts before mutating on failure, so the move is left intact; there
+        // is no non-ripple snapshot to restore from.
+        LOG_ERROR() << "MoveClipCommand: could not reverse non-ripple move";
+        return;
+    }
+    if (m_rippleMarkers && m_markersModified == 1) {
         m_markersModel.doReplace(m_markers);
     }
     // Select the original clips after undo.
@@ -819,6 +1082,194 @@ void MoveClipCommand::undo()
         selection << QPoint(clip.clipIndex, clip.trackIndex);
     }
     m_timeline.setSelection(selection);
+    if (m_trackDelta && !selection.isEmpty())
+        m_timeline.setCurrentTrack(selection.first().y());
+}
+
+// Opposite trim of the grow-by-drag redo, mutating the existing mix in place. Restoring the mix
+// from XML would leave mix_in/mix_out pointing at freed cuts and the consumer would segfault.
+bool MoveClipCommand::undoTransitionGrow()
+{
+    if (m_clips.isEmpty())
+        return false;
+    const Info &clip = m_clips.first();
+    int trackIndex = -1;
+    int clipIndex = -1;
+    auto info = m_model.findClipByUuid(clip.uuid, trackIndex, clipIndex);
+    if (!info || !info->cut) {
+        LOG_WARNING() << "MoveClipCommand: transition-grow undo could not find clip" << clip.uuid;
+        return false;
+    }
+    if (m_specialMove == GrowTransitionOut) {
+        m_model.trimTransitionOut(trackIndex, clipIndex, -m_positionDelta, true);
+        if (!m_ripple)
+            m_model.trimClipIn(trackIndex, clipIndex + 1, -m_positionDelta, true, false);
+    } else {
+        m_model.trimTransitionIn(trackIndex, clipIndex, m_positionDelta, true);
+        m_model.trimClipOut(trackIndex, clipIndex - 1, m_positionDelta, true, false);
+    }
+    return true;
+}
+
+// Inverse of redo: remove every moved clip and reinsert it at its original start, then put back
+// the dest clips the drop overwrote. Sequential moveClip() is not the inverse for >=2 ripple clips,
+// so the removal/insertion is done explicitly here.
+bool MoveClipCommand::undoExplicitMove()
+{
+    // Validate every lookup up front so a miss aborts before any mutation; once past this point
+    // the reversal runs to completion (non-ripple moves have no whole-track snapshot fallback).
+    QVector<Mlt::Producer> producers;
+    QSet<int> liftedTracks;
+    for (auto &clip : m_clips) {
+        int trackIndex = -1;
+        int clipIndex = -1;
+        auto info = m_model.findClipByUuid(clip.uuid, trackIndex, clipIndex);
+        if (!info || !info->producer || !info->producer->is_valid() || !info->cut) {
+            LOG_WARNING() << "MoveClipCommand: move undo could not find clip" << clip.uuid;
+            return false;
+        }
+        producers.append(info->producer);
+    }
+    QSet<QUuid> cutsToRemove = m_generatedCuts;
+    for (const auto &clip : m_clips)
+        cutsToRemove.insert(clip.uuid);
+    for (const auto &uuid : std::as_const(cutsToRemove)) {
+        int trackIndex = -1;
+        int clipIndex = -1;
+        auto info = m_model.findClipByUuid(uuid, trackIndex, clipIndex);
+        if (!info)
+            // A moving clip uuid was validated above; a generated cut may already be gone.
+            continue;
+        if (m_ripple) {
+            m_model.removeClip(trackIndex, clipIndex, m_rippleAllTracks);
+        } else {
+            // Defer consolidateBlanks to once per track after all lifts (see redo()).
+            m_model.liftClip(trackIndex, clipIndex, false);
+            liftedTracks.insert(trackIndex);
+        }
+    }
+    for (int trackIndex : std::as_const(liftedTracks))
+        m_model.consolidateBlanks(trackIndex);
+    int i = 0;
+    for (auto &clip : m_clips) {
+        Mlt::Producer &producer = producers[i++];
+        producer.set_in_and_out(clip.frame_in, clip.frame_out);
+        if (clip.start + producer.get_playtime() >= 0) {
+            if (m_ripple)
+                m_model.insertClip(clip.trackIndex, producer, clip.start, m_rippleAllTracks);
+            else
+                m_model.overwrite(clip.trackIndex, producer, clip.start, false);
+            applyMovedClipIdentity(m_model, clip.trackIndex, clip.start, clip.uuid, clip.group);
+        }
+    }
+    if (!m_ripple)
+        restoreOverwritten();
+    return true;
+}
+
+// Dest clips overwrite() will delete/split. Snapshot them (skipping the moving set and blanks) so
+// undo can put them back. Keyed by cut uuid.
+void MoveClipCommand::snapshotOverwritten()
+{
+    if (m_ripple)
+        return;
+    QSet<QUuid> moving;
+    for (auto &clip : m_clips)
+        moving.insert(clip.uuid);
+    QSet<QUuid> seen;
+    const int last = qMax(int(m_model.trackList().size()) - 1, 0);
+    for (auto &clip : m_clips) {
+        const int destTrack = qBound(0, clip.trackIndex + m_trackDelta, last);
+        const int destStart = clip.start + m_positionDelta;
+        const int destEnd = destStart + (clip.frame_out - clip.frame_in + 1);
+        auto mltIndex = m_model.trackList().at(destTrack).mlt_index;
+        QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(mltIndex));
+        if (!track || !track->is_valid())
+            continue;
+        Mlt::Playlist playlist(*track);
+        const int from = playlist.get_clip_index_at(qMax(0, destStart));
+        const int to = playlist.get_clip_index_at(qMax(0, destEnd - 1));
+        for (int i = from; i <= to && i < playlist.count(); ++i) {
+            if (playlist.is_blank(i))
+                continue;
+            auto info = m_model.getClipInfo(destTrack, i);
+            if (!info || !info->producer || !info->producer->is_valid() || !info->cut)
+                continue;
+            QUuid uid = MLT.ensureHasUuid(*info->producer);
+            if (moving.contains(uid) || seen.contains(uid))
+                continue;
+            seen.insert(uid);
+            Overwritten dest;
+            dest.trackIndex = destTrack;
+            dest.start = info->start;
+            dest.frame_in = info->frame_in;
+            dest.frame_out = info->frame_out;
+            dest.group = info->cut->property_exists(kShotcutGroupProperty)
+                             ? info->cut->get_int(kShotcutGroupProperty)
+                             : -1;
+            dest.uuid = uid;
+            dest.xml = MLT.XML(info->producer, false, false);
+            if (!dest.xml.isEmpty())
+                m_overwritten.append(dest);
+        }
+    }
+}
+
+void MoveClipCommand::captureGeneratedCuts()
+{
+    m_generatedCuts.clear();
+    if (m_ripple)
+        return;
+
+    QSet<QUuid> expectedCuts;
+    for (const auto &clip : m_clips)
+        expectedCuts.insert(clip.uuid);
+    for (const auto &clip : m_overwritten)
+        expectedCuts.insert(clip.uuid);
+
+    const int last = qMax(int(m_model.trackList().size()) - 1, 0);
+    for (const auto &clip : m_clips) {
+        const int trackIndex = qBound(0, clip.trackIndex + m_trackDelta, last);
+        const int start = clip.start + m_positionDelta;
+        const int end = start + clip.frame_out - clip.frame_in;
+        auto mltIndex = m_model.trackList().at(trackIndex).mlt_index;
+        QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(mltIndex));
+        if (!track || !track->is_valid())
+            continue;
+        Mlt::Playlist playlist(*track);
+        const int from = playlist.get_clip_index_at(qMax(0, start));
+        const int to = playlist.get_clip_index_at(qMax(0, end));
+        for (int i = from; i <= to && i < playlist.count(); ++i) {
+            if (playlist.is_blank(i))
+                continue;
+            auto info = m_model.getClipInfo(trackIndex, i);
+            if (!info || !info->producer || !info->producer->is_valid())
+                continue;
+            QUuid uuid = MLT.ensureHasUuid(*info->producer);
+            if (!expectedCuts.contains(uuid))
+                m_generatedCuts.insert(uuid);
+        }
+    }
+}
+
+bool MoveClipCommand::restoreOverwritten()
+{
+    bool ok = true;
+    for (const auto &dest : std::as_const(m_overwritten)) {
+        Mlt::Producer restored(MLT.profile(), "xml-string", dest.xml.toUtf8().constData());
+        if (!restored.is_valid()) {
+            LOG_WARNING() << "MoveClipCommand: could not restore overwritten clip" << dest.uuid;
+            ok = false;
+            continue;
+        }
+        prepareRestoredProducer(restored);
+        restored.set_in_and_out(dest.frame_in, dest.frame_out);
+        MLT.setUuid(restored, dest.uuid);
+        m_model.overwrite(dest.trackIndex, restored, dest.start, false);
+        applyMovedClipIdentity(m_model, dest.trackIndex, dest.start, dest.uuid, dest.group);
+        reconnectTransitionsAround(m_model, dest.trackIndex, dest.start);
+    }
+    return ok;
 }
 
 bool MoveClipCommand::mergeWith(const QUndoCommand *other)
@@ -828,9 +1279,14 @@ bool MoveClipCommand::mergeWith(const QUndoCommand *other)
     if (that->id() != id() || that->m_clips.size() != m_clips.size() || that->m_ripple != m_ripple
         || that->m_rippleAllTracks != m_rippleAllTracks || that->m_rippleMarkers != m_rippleMarkers)
         return false;
-    if (that->m_undoHelper.affectedTracks() != m_undoHelper.affectedTracks()) {
+    if (that->trackScope() != trackScope()) {
         return false;
     }
+    if (that->m_specialMove != m_specialMove)
+        return false;
+    // Merged nudges would lose the dest snapshots captured by a later drop.
+    if (!m_overwritten.isEmpty() || !that->m_overwritten.isEmpty())
+        return false;
     if (that->m_trackDelta || m_trackDelta) {
         // Do not merge move commands if the move is between tracks.
         // In particular, if a clip is moved to a track and then back to the original track,
@@ -846,34 +1302,29 @@ bool MoveClipCommand::mergeWith(const QUndoCommand *other)
         thatIterator++;
     }
     m_positionDelta += that->m_positionDelta;
-    m_undoHelper.recordAfterState();
+    if (m_ripple)
+        m_undoHelper.recordAfterState();
     return true;
 }
 
 void MoveClipCommand::redoMarkers()
 {
-    if (m_rippleMarkers) {
+    if (m_rippleMarkers && m_markersModified == -1) {
+        m_markersModified = 0;
         if (m_markers.size() == 0) {
             m_markers = m_markersModel.getMarkers();
         }
         QList<Markers::Marker> newMarkers = m_markers;
-        bool markersModified = false;
         for (int i = 0; i < newMarkers.size(); i++) {
             Markers::Marker &marker = newMarkers[i];
-            if (marker.start < m_earliestStart
-                && marker.start > (m_earliestStart + m_positionDelta)) {
-                // This marker is in the overwritten segment. Remove it
-                newMarkers.removeAt(i);
-                i--;
-                markersModified = true;
-            } else if (marker.start >= m_earliestStart) {
+            if (marker.start >= m_earliestStart) {
                 // This marker is after the start of the moved segment. Shift it with the move
                 marker.start += m_positionDelta;
                 marker.end += m_positionDelta;
-                markersModified = true;
+                m_markersModified = 1;
             }
         }
-        if (markersModified) {
+        if (m_markersModified == 1) {
             m_markersModel.doReplace(newMarkers);
         } else {
             m_markers.clear();
@@ -887,6 +1338,8 @@ TrimClipInCommand::TrimClipInCommand(MultitrackModel &model,
                                      int clipIndex,
                                      int delta,
                                      bool ripple,
+                                     bool rippleAllTracks,
+                                     bool rippleMarkers,
                                      bool redo,
                                      QUndoCommand *parent)
     : TrimCommand(parent)
@@ -896,8 +1349,8 @@ TrimClipInCommand::TrimClipInCommand(MultitrackModel &model,
     , m_clipIndex(clipIndex)
     , m_delta(delta)
     , m_ripple(ripple)
-    , m_rippleAllTracks(Settings.timelineRippleAllTracks())
-    , m_rippleMarkers(Settings.timelineRippleMarkers() && m_ripple)
+    , m_rippleAllTracks(rippleAllTracks)
+    , m_rippleMarkers(rippleMarkers && m_ripple)
     , m_redo(redo)
 {
     setText(QObject::tr("Trim clip in point"));
@@ -949,12 +1402,10 @@ void TrimClipInCommand::redo()
         LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex << "delta"
                     << m_delta;
         m_undoHelper.reset(new UndoHelper(m_model));
-        if (m_ripple) {
-            m_undoHelper->setHints(UndoHelper::SkipXML);
-        } else {
+        m_undoHelper->setText(text());
+        if (m_ripple)
             m_undoHelper->setHints(UndoHelper::RestoreTracks);
-        }
-        m_undoHelper->recordBeforeState();
+        m_undoHelper->recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
         m_model.trimClipIn(m_trackIndex, m_clipIndex, m_delta, m_ripple, m_rippleAllTracks);
         m_undoHelper->recordAfterState();
     } else {
@@ -997,6 +1448,8 @@ TrimClipOutCommand::TrimClipOutCommand(MultitrackModel &model,
                                        int clipIndex,
                                        int delta,
                                        bool ripple,
+                                       bool rippleAllTracks,
+                                       bool rippleMarkers,
                                        bool redo,
                                        QUndoCommand *parent)
     : TrimCommand(parent)
@@ -1006,8 +1459,8 @@ TrimClipOutCommand::TrimClipOutCommand(MultitrackModel &model,
     , m_clipIndex(clipIndex)
     , m_delta(delta)
     , m_ripple(ripple)
-    , m_rippleAllTracks(Settings.timelineRippleAllTracks())
-    , m_rippleMarkers(Settings.timelineRippleMarkers() && m_ripple)
+    , m_rippleAllTracks(rippleAllTracks)
+    , m_rippleMarkers(rippleMarkers && m_ripple)
     , m_redo(redo)
 {
     setText(QObject::tr("Trim clip out point"));
@@ -1063,9 +1516,10 @@ void TrimClipOutCommand::redo()
 
     if (m_redo) {
         m_undoHelper.reset(new UndoHelper(m_model));
+        m_undoHelper->setText(text());
         if (!m_ripple)
             m_undoHelper->setHints(UndoHelper::SkipXML);
-        m_undoHelper->recordBeforeState();
+        m_undoHelper->recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
         m_clipIndex
             = m_model.trimClipOut(m_trackIndex, m_clipIndex, m_delta, m_ripple, m_rippleAllTracks);
         m_undoHelper->recordAfterState();
@@ -1119,7 +1573,7 @@ SplitCommand::SplitCommand(MultitrackModel &model,
     } else {
         setText(QObject::tr("Split clips"));
     }
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.setText(text());
 }
 
 void SplitCommand::redo()
@@ -1127,7 +1581,13 @@ void SplitCommand::redo()
     LOG_DEBUG() << "trackIndex" << m_trackIndex[0] << "clipIndex" << m_clipIndex[0] << "position"
                 << m_position;
     MAIN.filterController()->pauseUndoTracking();
-    m_undoHelper.recordBeforeState();
+    for (int i = 0; i < m_trackIndex.size(); i++) {
+        if (auto info = m_model.getClipInfo(m_trackIndex[i], m_clipIndex[i])) {
+            if (info->producer && info->producer->is_valid())
+                m_undoHelper.storeXmlForClip(MLT.ensureHasUuid(*info->producer));
+        }
+    }
+    m_undoHelper.recordBeforeState(QSet<int>(m_trackIndex.begin(), m_trackIndex.end()));
     for (int i = 0; i < m_trackIndex.size(); i++) {
         m_model.splitClip(m_trackIndex[i], m_clipIndex[i], m_position);
     }
@@ -1236,6 +1696,7 @@ AddTransitionCommand::AddTransitionCommand(TimelineDock &timeline,
     , m_markerNewStart(-1)
 {
     setText(QObject::tr("Add transition"));
+    m_undoHelper.setText(text());
 }
 
 void AddTransitionCommand::redo()
@@ -1254,7 +1715,20 @@ void AddTransitionCommand::redo()
         }
     }
 
-    m_undoHelper.recordBeforeState();
+    // Ripple-all-tracks can shift clips on other tracks, which the fine-grained diff does not
+    // track across tracks; fall back to whole-track restore only then.
+    if (m_rippleAllTracks) {
+        m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    } else {
+        // Snapshot the clips the mix re-cuts so undo restores them without parsing the track.
+        for (int idx : {m_clipIndex - 1, m_clipIndex, m_clipIndex + 1}) {
+            if (auto info = m_model.getClipInfo(m_trackIndex, idx)) {
+                if (info->producer && info->producer->is_valid())
+                    m_undoHelper.storeXmlForClip(MLT.ensureHasUuid(*info->producer));
+            }
+        }
+    }
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
     m_transitionIndex
         = m_model.addTransition(m_trackIndex, m_clipIndex, m_position, m_ripple, m_rippleAllTracks);
     LOG_DEBUG() << "m_transitionIndex" << m_transitionIndex;
@@ -1269,10 +1743,7 @@ void AddTransitionCommand::redo()
         for (int i = 0; i < newMarkers.size(); i++) {
             Markers::Marker &marker = newMarkers[i];
             if (marker.start <= m_markerOldStart && marker.start > m_markerNewStart) {
-                // This marker is in the overwritten segment. Remove it
-                newMarkers.removeAt(i);
-                i--;
-                markersModified = true;
+                // This marker is in the overwritten segment. Ignore it
             } else if (marker.start >= m_markerOldStart) {
                 // This marker is after the start of the moved segment. Shift it with the move
                 marker.start += startDelta;
@@ -1302,6 +1773,78 @@ void AddTransitionCommand::undo()
             m_markersModel.doReplace(m_markers);
         }
     }
+}
+
+CreateTransitionCommand::CreateTransitionCommand(MultitrackModel &model,
+                                                 int trackIndex,
+                                                 int leftIndex,
+                                                 int rightIndex,
+                                                 int duration,
+                                                 bool preserve,
+                                                 bool ripple,
+                                                 bool rippleAllTracks,
+                                                 QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_model(model)
+    , m_trackIndex(trackIndex)
+    , m_leftIndex(leftIndex)
+    , m_rightIndex(rightIndex)
+    , m_duration(duration)
+    , m_preserve(preserve)
+    , m_ripple(ripple)
+    , m_rippleAllTracks(ripple && rippleAllTracks)
+    , m_undoHelper(model)
+{
+    setText(QObject::tr("Add transition"));
+    m_undoHelper.setText(text());
+    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+}
+
+void CreateTransitionCommand::redo()
+{
+    LOG_DEBUG() << m_trackIndex << m_leftIndex << m_rightIndex << m_duration << m_preserve
+                << m_ripple << m_rippleAllTracks;
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
+    const auto left = m_model.makeIndex(m_trackIndex, m_leftIndex);
+    const int boundary = m_model.data(left, MultitrackModel::StartRole).toInt()
+                         + m_model.data(left, MultitrackModel::DurationRole).toInt();
+    int rightIndex = m_rightIndex;
+    m_transitionIndex = -1;
+    if (m_preserve) {
+        if (rightIndex > m_leftIndex + 1) {
+            if (m_ripple) {
+                m_model.removeClip(m_trackIndex, m_leftIndex + 1, m_rippleAllTracks);
+            } else if (!m_model.moveClip(m_trackIndex,
+                                         m_trackIndex,
+                                         rightIndex,
+                                         boundary,
+                                         false,
+                                         false)) {
+                LOG_ERROR() << "Failed to close transition gap";
+                m_undoHelper.recordAfterState();
+                return;
+            }
+            rightIndex = m_leftIndex + 1;
+        }
+        // Extend the right clip, then overlap exactly that extension. This avoids mix_out's
+        // whole-clip special case when the source in point equals the transition duration.
+        m_model.trimClipIn(m_trackIndex, rightIndex, -m_duration, true, false);
+        m_transitionIndex
+            = m_model.addTransition(m_trackIndex, rightIndex, boundary - m_duration, true, false);
+    } else {
+        m_transitionIndex = m_model.addTransition(m_trackIndex,
+                                                  rightIndex,
+                                                  boundary - m_duration,
+                                                  m_ripple,
+                                                  m_rippleAllTracks);
+    }
+    m_undoHelper.recordAfterState();
+}
+
+void CreateTransitionCommand::undo()
+{
+    LOG_DEBUG() << m_trackIndex << m_leftIndex << m_rightIndex;
+    m_undoHelper.undoChanges();
 }
 
 TrimTransitionInCommand::TrimTransitionInCommand(MultitrackModel &model,
@@ -1407,6 +1950,54 @@ bool TrimTransitionOutCommand::mergeWith(const QUndoCommand *other)
     if (that->id() != id() || that->m_trackIndex != m_trackIndex || that->m_clipIndex != m_clipIndex)
         return false;
     m_delta += static_cast<const TrimTransitionOutCommand *>(other)->m_delta;
+    return true;
+}
+
+ResizeTransitionCommand::ResizeTransitionCommand(MultitrackModel &model,
+                                                 int trackIndex,
+                                                 int transitionIndex,
+                                                 int delta,
+                                                 bool redo,
+                                                 QUndoCommand *parent)
+    : TrimCommand(parent)
+    , m_model(model)
+    , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
+    , m_transitionIndex(transitionIndex)
+    , m_delta(delta)
+    , m_redo(redo)
+{
+    setText(QObject::tr("Resize transition"));
+}
+
+void ResizeTransitionCommand::redo()
+{
+    if (m_redo) {
+        MAIN.filterController()->pauseUndoTracking();
+        m_model.trimTransitionIn(m_trackIndex, m_transitionIndex - 1, -m_delta);
+        m_model.trimTransitionOut(m_trackIndex, m_transitionIndex + 1, -m_delta);
+        MAIN.filterController()->resumeUndoTracking();
+    } else {
+        m_redo = true;
+    }
+}
+
+void ResizeTransitionCommand::undo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "transitionIndex" << m_transitionIndex << "delta"
+                << m_delta;
+    MAIN.filterController()->pauseUndoTracking();
+    m_model.trimTransitionIn(m_trackIndex, m_transitionIndex - 1, m_delta);
+    m_model.trimTransitionOut(m_trackIndex, m_transitionIndex + 1, m_delta);
+    MAIN.filterController()->resumeUndoTracking();
+}
+
+bool ResizeTransitionCommand::mergeWith(const QUndoCommand *other)
+{
+    const ResizeTransitionCommand *that = static_cast<const ResizeTransitionCommand *>(other);
+    if (that->id() != id() || that->m_trackIndex != m_trackIndex
+        || that->m_transitionIndex != m_transitionIndex)
+        return false;
+    m_delta += that->m_delta;
     return true;
 }
 
@@ -1749,6 +2340,7 @@ RemoveTrackCommand::RemoveTrackCommand(MultitrackModel &model, int trackIndex, Q
         setText(QObject::tr("Remove audio track"));
     else if (m_trackType == VideoTrackType)
         setText(QObject::tr("Remove video track"));
+    m_undoHelper.setText(text());
 
     // Get the track as MLT playlist.
     int mlt_index = m_model.trackList().at(m_trackIndex).mlt_index;
@@ -1771,7 +2363,8 @@ void RemoveTrackCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "type"
                 << (m_trackType == AudioTrackType ? "audio" : "video");
-    m_undoHelper.recordBeforeState();
+    m_undoHelper.setHints(UndoHelper::RestoreTracks);
+    m_undoHelper.recordBeforeState({m_trackIndex});
     int mlt_index = m_model.trackList().at(m_trackIndex).mlt_index;
     QScopedPointer<Mlt::Producer> producer(m_model.tractor()->track(mlt_index));
     Mlt::Playlist playlist(*producer);
@@ -1850,7 +2443,7 @@ ChangeBlendModeCommand::ChangeBlendModeCommand(Mlt::Transition &transition,
 
 void ChangeBlendModeCommand::redo()
 {
-    LOG_DEBUG() << "mode" << m_newMode;
+    LOG_DEBUG() << "mode" << m_propertyName << m_newMode;
     if (!m_newMode.isEmpty()) {
         m_transition.set("disable", 0);
         m_transition.set(m_propertyName.toLatin1().constData(), m_newMode.toUtf8().constData());
@@ -1863,7 +2456,7 @@ void ChangeBlendModeCommand::redo()
 
 void ChangeBlendModeCommand::undo()
 {
-    LOG_DEBUG() << "mode" << m_newMode;
+    LOG_DEBUG() << "mode" << m_propertyName << m_newMode;
     if (!m_oldMode.isEmpty()) {
         m_transition.set("disable", 0);
         m_transition.set(m_propertyName.toLatin1().constData(), m_oldMode.toUtf8().constData());
@@ -1872,6 +2465,127 @@ void ChangeBlendModeCommand::undo()
     }
     MLT.refreshConsumer();
     emit modeChanged(m_oldMode);
+}
+
+ChangeTransitionPropertyCommand::ChangeTransitionPropertyCommand(int trackIndex,
+                                                                 const QString &propertyName,
+                                                                 double value,
+                                                                 const QString &text,
+                                                                 bool mergeable,
+                                                                 QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_trackIndex(trackIndex)
+    , m_propertyName(propertyName)
+    , m_newValue(value)
+    , m_oldValue(value)
+    , m_mergeable(mergeable)
+{
+    setText(text);
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (transition && transition->is_valid()) {
+        m_oldValue = transition->get_double(m_propertyName.toLatin1().constData());
+    }
+}
+
+void ChangeTransitionPropertyCommand::redo()
+{
+    LOG_DEBUG() << "property" << m_propertyName << m_newValue;
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (!transition || !transition->is_valid()) {
+        LOG_WARNING() << "Could not find mix transition for track" << m_trackIndex;
+        return;
+    }
+    transition->set(m_propertyName.toLatin1().constData(), m_newValue);
+    MLT.refreshConsumer();
+    emit valueChanged(m_newValue);
+}
+
+void ChangeTransitionPropertyCommand::undo()
+{
+    LOG_DEBUG() << "property" << m_propertyName << m_oldValue;
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (!transition || !transition->is_valid()) {
+        LOG_WARNING() << "Could not find mix transition for track" << m_trackIndex;
+        return;
+    }
+    transition->set(m_propertyName.toLatin1().constData(), m_oldValue);
+    MLT.refreshConsumer();
+    emit valueChanged(m_oldValue);
+}
+
+bool ChangeTransitionPropertyCommand::mergeWith(const QUndoCommand *other)
+{
+    const ChangeTransitionPropertyCommand *that
+        = static_cast<const ChangeTransitionPropertyCommand *>(other);
+    if (!m_mergeable || !that->m_mergeable || that->id() != id()
+        || that->m_trackIndex != m_trackIndex || that->m_propertyName != m_propertyName) {
+        return false;
+    }
+    m_newValue = that->m_newValue;
+    return true;
+}
+
+ChangeDuckThresholdCommand::ChangeDuckThresholdCommand(int trackIndex,
+                                                       double value,
+                                                       bool enabled,
+                                                       const QString &text,
+                                                       bool isToggle,
+                                                       QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_trackIndex(trackIndex)
+    , m_enabled(enabled)
+    , m_isToggle(isToggle)
+    , m_newValue(value)
+    , m_oldValue(value)
+    , m_oldRealValue(0.0)
+{
+    setText(text.isEmpty() ? QObject::tr("Change track duck threshold") : text);
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (transition && transition->is_valid()) {
+        if (transition->property_exists(kShotcutDuckThresholdProperty))
+            m_oldValue = transition->get_double(kShotcutDuckThresholdProperty);
+        else
+            m_oldValue = transition->get_double("duck_threshold");
+        m_oldRealValue = transition->get_double("duck_threshold");
+    }
+}
+
+void ChangeDuckThresholdCommand::redo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "value" << m_newValue;
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (!transition || !transition->is_valid())
+        return;
+    transition->set(kShotcutDuckEnabledProperty, m_enabled ? 1 : 0);
+    transition->set(kShotcutDuckThresholdProperty, m_newValue);
+    transition->set("duck_threshold", m_enabled ? m_newValue : 0.0);
+    MLT.refreshConsumer();
+    emit valueChanged(m_newValue);
+}
+
+void ChangeDuckThresholdCommand::undo()
+{
+    QScopedPointer<Mlt::Transition> transition(getMixTransitionByTrackIndex(m_trackIndex));
+    if (!transition || !transition->is_valid())
+        return;
+    const bool oldEnabled = transition->property_exists(kShotcutDuckEnabledProperty)
+                                ? transition->get_int(kShotcutDuckEnabledProperty) != 0
+                                : !qFuzzyIsNull(m_oldRealValue);
+    transition->set(kShotcutDuckEnabledProperty, oldEnabled ? 1 : 0);
+    transition->set(kShotcutDuckThresholdProperty, m_oldValue);
+    transition->set("duck_threshold", oldEnabled ? m_oldRealValue : 0.0);
+    MLT.refreshConsumer();
+    emit valueChanged(m_oldValue);
+}
+
+bool ChangeDuckThresholdCommand::mergeWith(const QUndoCommand *other)
+{
+    const ChangeDuckThresholdCommand *that = static_cast<const ChangeDuckThresholdCommand *>(other);
+    if (m_isToggle || that->m_isToggle || that->id() != id() || that->m_trackIndex != m_trackIndex
+        || that->m_enabled != m_enabled)
+        return false;
+    m_newValue = that->m_newValue;
+    return true;
 }
 
 UpdateCommand::UpdateCommand(
@@ -1887,14 +2601,16 @@ UpdateCommand::UpdateCommand(
     , m_rippleAllTracks(Settings.timelineRippleAllTracks())
 {
     setText(QObject::tr("Change clip properties"));
-    m_undoHelper.recordBeforeState();
+    m_undoHelper.setText(text());
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
+    auto info = timeline.model()->getClipInfo(m_trackIndex, m_clipIndex);
+    if (info && info->producer && info->producer->is_valid())
+        m_uuid = MLT.ensureHasUuid(*info->producer);
 }
 
 void UpdateCommand::setXmlAfter(const QString &xml)
 {
     m_xmlAfter = xml;
-    m_ripple = Settings.timelineRipple();
-    m_rippleAllTracks = Settings.timelineRippleAllTracks();
 }
 
 void UpdateCommand::setPosition(int trackIndex, int clipIndex, int position)
@@ -1905,12 +2621,14 @@ void UpdateCommand::setPosition(int trackIndex, int clipIndex, int position)
         m_clipIndex = clipIndex;
     if (position >= 0)
         m_position = position;
-    m_undoHelper.recordBeforeState();
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
 }
 
-void UpdateCommand::setRippleAllTracks(bool ripple)
+void UpdateCommand::setRipple(bool ripple, bool rippleAllTracks)
 {
-    m_rippleAllTracks = ripple;
+    m_ripple = ripple;
+    m_rippleAllTracks = rippleAllTracks;
+    m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
 }
 
 void UpdateCommand::redo()
@@ -1918,8 +2636,10 @@ void UpdateCommand::redo()
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex << "position"
                 << m_position;
     if (!m_isFirstRedo)
-        m_undoHelper.recordBeforeState();
+        m_undoHelper.recordBeforeState(m_rippleAllTracks ? QSet<int>() : QSet<int>{m_trackIndex});
     Mlt::Producer clip(MLT.profile(), "xml-string", m_xmlAfter.toUtf8().constData());
+    if (!m_uuid.isNull())
+        MLT.setUuid(clip, m_uuid);
     if (m_ripple) {
         m_timeline.model()->removeClip(m_trackIndex, m_clipIndex, m_rippleAllTracks);
         m_timeline.model()->insertClip(m_trackIndex, clip, m_position, m_rippleAllTracks, false);
@@ -1956,6 +2676,7 @@ DetachAudioCommand::DetachAudioCommand(TimelineDock &timeline,
     , m_trackAdded(false)
 {
     setText(QObject::tr("Detach Audio"));
+    m_undoHelper.setText(text());
 }
 
 void DetachAudioCommand::redo()
@@ -1983,8 +2704,7 @@ void DetachAudioCommand::redo()
         // Remove audio filters from the video clip.
         for (int i = 0; i < videoClip.filter_count(); i++) {
             Mlt::Filter *filter = videoClip.filter(i);
-            if (filter && filter->is_valid() && !filter->get_int("_loader")
-                && !filter->get_int(kShotcutHiddenProperty)) {
+            if (Util::isUserFilter(filter)) {
                 QmlMetadata *newMeta = MAIN.filterController()->metadataForService(filter);
                 if (newMeta && newMeta->isAudio()) {
                     videoClip.detach(*filter);
@@ -2000,8 +2720,7 @@ void DetachAudioCommand::redo()
         // Remove video filters from the audio clip.
         for (int i = 0; i < audioClip.filter_count(); i++) {
             Mlt::Filter *filter = audioClip.filter(i);
-            if (filter && filter->is_valid() && !filter->get_int("_loader")
-                && !filter->get_int(kShotcutHiddenProperty)) {
+            if (Util::isUserFilter(filter)) {
                 QmlMetadata *newMeta = MAIN.filterController()->metadataForService(filter);
                 if (newMeta && !newMeta->isAudio()) {
                     audioClip.detach(*filter);
@@ -2051,7 +2770,7 @@ void DetachAudioCommand::redo()
                     }
                 }
             }
-            m_undoHelper.recordBeforeState();
+            m_undoHelper.recordBeforeState({m_trackIndex, m_targetTrackIndex});
             // Add the clip to the new audio track.
             model->overwrite(m_targetTrackIndex, audioClip, m_position, false);
             // Replace the original clip with the video only clip
@@ -2107,14 +2826,15 @@ ReplaceCommand::ReplaceCommand(
     , m_undoHelper(model)
 {
     setText(QObject::tr("Replace timeline clip"));
-    m_undoHelper.recordBeforeState();
+    m_undoHelper.setText(text());
+    m_undoHelper.recordBeforeState({m_trackIndex});
 }
 
 void ReplaceCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
     if (!m_isFirstRedo)
-        m_undoHelper.recordBeforeState();
+        m_undoHelper.recordBeforeState({m_trackIndex});
     Mlt::Producer clip(MLT.profile(), "xml-string", m_xml.toUtf8().constData());
     m_model.replace(m_trackIndex, m_clipIndex, clip);
     m_undoHelper.recordAfterState();
@@ -2133,9 +2853,11 @@ AlignClipsCommand::AlignClipsCommand(MultitrackModel &model, QUndoCommand *paren
     , m_undoHelper(m_model)
     , m_redo(false)
 {
-    m_undoHelper.setHints(UndoHelper::RestoreTracks);
-    m_undoHelper.recordBeforeState();
+    // recordBeforeState() is deferred to redo(), once addAlignment() has populated
+    // m_alignments and a precise track scope can be computed instead of scanning the
+    // whole project.
     setText(QObject::tr("Align clips to reference track"));
+    m_undoHelper.setText(text());
 }
 
 void AlignClipsCommand::addAlignment(QUuid uuid, int offset, double speed)
@@ -2150,6 +2872,18 @@ void AlignClipsCommand::addAlignment(QUuid uuid, int offset, double speed)
 void AlignClipsCommand::redo()
 {
     LOG_DEBUG() << "Alignment Clips:" << m_alignments.size();
+    if (!m_redo) {
+        // Alignment only repositions a clip within its own track, so the scope is just the
+        // tracks the aligned clips currently live on.
+        QSet<int> scope;
+        for (auto &alignment : m_alignments) {
+            int trackIndex, clipIndex;
+            if (m_model.findClipByUuid(alignment.uuid, trackIndex, clipIndex))
+                scope << trackIndex;
+        }
+        m_undoHelper.setHints(UndoHelper::RestoreTracks);
+        m_undoHelper.recordBeforeState(scope);
+    }
     struct ClipItem
     {
         Mlt::Producer *clip;
@@ -2243,8 +2977,7 @@ void ApplyFiltersCommand::redo()
     QList<QmlMetadata *> m_applyMeta;
     for (int i = 0; i < filtersProducer.filter_count(); i++) {
         Mlt::Filter *filter = filtersProducer.filter(i);
-        if (filter && filter->is_valid() && !filter->get_int("_loader")
-            && !filter->get_int(kShotcutHiddenProperty)) {
+        if (Util::isUserFilter(filter)) {
             m_applyMeta.append(MAIN.filterController()->metadataForService(filter));
         }
         delete filter;
@@ -2256,8 +2989,7 @@ void ApplyFiltersCommand::redo()
             // Remove any filters that would be duplicated by the new filters
             for (int i = 0; i < clipInfo->producer->filter_count(); i++) {
                 Mlt::Filter *filter = clipInfo->producer->filter(i);
-                if (filter && filter->is_valid() && !filter->get_int("_loader")
-                    && !filter->get_int(kShotcutHiddenProperty)) {
+                if (Util::isUserFilter(filter)) {
                     QmlMetadata *currentMeta = MAIN.filterController()->metadataForService(filter);
                     for (int j = 0; j < m_applyMeta.size(); j++) {
                         if (m_applyMeta[j] == currentMeta) {
@@ -2288,8 +3020,7 @@ void ApplyFiltersCommand::undo()
             // Remove existing filters
             for (int i = 0; i < clipInfo->producer->filter_count(); i++) {
                 Mlt::Filter *filter = clipInfo->producer->filter(i);
-                if (filter && filter->is_valid() && !filter->get_int("_loader")
-                    && !filter->get_int(kShotcutHiddenProperty)) {
+                if (Util::isUserFilter(filter)) {
                     clipInfo->producer->detach(*filter);
                     i--;
                 }
@@ -2344,6 +3075,40 @@ bool ChangeGainCommand::mergeWith(const QUndoCommand *other)
         || (!that->m_gain && m_gain != that->m_gain))
         return false;
     m_gain = static_cast<const ChangeGainCommand *>(other)->m_gain;
+    return true;
+}
+
+ChangeTrackGainCommand::ChangeTrackGainCommand(MultitrackModel &model,
+                                               int trackIndex,
+                                               double gain,
+                                               QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_model(model)
+    , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
+    , m_gain(gain)
+    , m_previous(model.data(model.index(trackIndex), MultitrackModel::GainRole).toDouble())
+{
+    setText(QObject::tr("Adjust track gain/volume"));
+}
+
+void ChangeTrackGainCommand::redo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "gain" << m_gain;
+    m_model.setTrackGain(m_trackIndex, m_gain);
+}
+
+void ChangeTrackGainCommand::undo()
+{
+    LOG_DEBUG() << "trackIndex" << m_trackIndex << "gain" << m_previous;
+    m_model.setTrackGain(m_trackIndex, m_previous);
+}
+
+bool ChangeTrackGainCommand::mergeWith(const QUndoCommand *other)
+{
+    const ChangeTrackGainCommand *that = static_cast<const ChangeTrackGainCommand *>(other);
+    if (that->id() != id() || that->m_trackIndex != m_trackIndex)
+        return false;
+    m_gain = that->m_gain;
     return true;
 }
 

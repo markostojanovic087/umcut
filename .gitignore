@@ -14,6 +14,8 @@ src/shotcut
 *.qm
 *.dot
 *.frag
+!src/qml/views/hdr_gain.frag
+!src/qml/views/vulkan_preview.frag
 *.log
 .directory
 *.orig
@@ -24,6 +26,7 @@ src/qml/export-edl/node_modules
 /.qmake.stash
 packaging/linux/org.shotcut.Shotcut.metainfo.xml
 build/
+install/
 *.Debug
 *.Release
 *.exe
@@ -33,13 +36,25 @@ packaging/windows/shotcut.rc
 build.ninja
 rules.ninja
 CMakeCache.txt
+CTestTestfile.cmake
+# In-source test executables and autogen directories; keep test sources visible.
+/tests/test_*
+!/tests/test_*.cpp
 *CMakeFiles/
 CuteLogger/CuteLogger_autogen/
 install_manifest.txt
 share/
 src/shotcut_autogen/
 .qt
-translations/.lupdate/shotcut_project.cmake
+translations/.lupdate
 .DS_Store
 scripts/build-shotcut.conf
 *~
+.vscode
+MinimalMediaBackend/
+CuteLogger/libCuteLogger.dll
+docs/qml-api/
+docs/scripting-api/
+shotcut.code-workspace
+.qtcreator/
+Testing

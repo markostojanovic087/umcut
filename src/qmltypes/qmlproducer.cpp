@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2016-2023 Meltytech, LLC
+ * Copyright (c) 2016-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,11 +18,11 @@
 #include "qmlproducer.h"
 
 #include "Logger.h"
+#include "docks/timelinedock.h"
 #include "mainwindow.h"
 #include "mltcontroller.h"
 #include "models/audiolevelstask.h"
 #include "qmltypes/qmlapplication.h"
-#include "settings.h"
 #include "util.h"
 #include "widgets/glaxnimateproducerwidget.h"
 
@@ -31,12 +31,93 @@ static const char *kHeightProperty = "meta.media.height";
 static const char *kAspectNumProperty = "meta.media.sample_aspect_num";
 static const char *kAspectDenProperty = "meta.media.sample_aspect_den";
 
+/*!
+    \qmltype Producer
+    \inqmlmodule org.shotcut.qml
+    \brief Represents the clip currently loaded in the \b Filters panel, accessed via the \c producer context property.
+
+    \c producer describes the clip that the currently displayed filter is attached to.
+    It is available in the Filters panel as the \c producer context property.
+
+    \code
+    var startFrame = producer.in
+    var endFrame   = producer.out
+    var fps        = profile.fps
+    \endcode
+*/
+
+/*!
+    \qmlsignal Producer::producerChanged()
+    \brief Emitted when the underlying producer or its properties change.
+*/
+
+/*!
+    \qmlsignal Producer::positionChanged(int position)
+    \brief Emitted when the playhead \a position within the clip changes.
+*/
+
+/*!
+    \qmlsignal Producer::seeked(int position)
+    \brief Emitted when the clip is seeked to time \a position.
+*/
+
+/*!
+    \qmlsignal Producer::inChanged(int delta)
+    \brief Emitted when the clip's in-point changes. \a delta is the frame offset.
+*/
+
+/*!
+    \qmlsignal Producer::outChanged(int delta)
+    \brief Emitted when the clip's out-point changes. \a delta is the frame offset.
+*/
+
+/*!
+    \qmlsignal Producer::durationChanged()
+    \brief Emitted when the clip's duration changes.
+*/
+
+/*!
+    \qmlsignal Producer::lengthChanged()
+    \brief Emitted when the source media length changes.
+*/
+
+/*!
+    \qmlproperty int Producer::duration
+    \brief The duration of the clip in frames (\c out - \c in + 1).
+*/
+
+/*!
+    \qmlproperty int Producer::length
+    \brief The total length of the underlying source media in frames.
+*/
+
+/*!
+    \qmlproperty string Producer::mlt_service
+    \brief The MLT service name of the producer (e.g. \c "avformat", \c "color").
+*/
+
+/*!
+    \qmlproperty string Producer::hash
+    \brief A content-based hash of the producer's media, used for caching.
+*/
+
+/*!
+    \qmlproperty int Producer::position
+    \brief The current playhead position within the clip, in frames relative to \l in.
+    Setting this seeks the preview to that position.
+*/
+
 QmlProducer::QmlProducer(QObject *parent)
     : QObject(parent)
 {
     connect(this, SIGNAL(inChanged(int)), this, SIGNAL(durationChanged()));
     connect(this, SIGNAL(outChanged(int)), this, SIGNAL(durationChanged()));
 }
+
+/*!
+    \qmlproperty int Producer::in
+    \brief The in-point of the clip in frames (absolute timeline position).
+*/
 
 int QmlProducer::in()
 {
@@ -51,6 +132,11 @@ int QmlProducer::in()
         return m_producer.get_in();
 }
 
+/*!
+    \qmlproperty int Producer::out
+    \brief The out-point of the clip in frames (absolute timeline position).
+*/
+
 int QmlProducer::out()
 {
     if (!m_producer.is_valid())
@@ -63,6 +149,11 @@ int QmlProducer::out()
     else
         return m_producer.get_out();
 }
+
+/*!
+    \qmlproperty real Producer::aspectRatio
+    \brief The pixel aspect ratio of the producer's media.
+*/
 
 double QmlProducer::aspectRatio()
 {
@@ -79,6 +170,11 @@ double QmlProducer::aspectRatio()
     return MLT.profile().dar();
 }
 
+/*!
+    \qmlproperty string Producer::resource
+    \brief The file path or resource string of the underlying media.
+*/
+
 QString QmlProducer::resource()
 {
     if (!m_producer.is_valid())
@@ -89,20 +185,88 @@ QString QmlProducer::resource()
     return result;
 }
 
+/*!
+    \qmlproperty string Producer::name
+    \brief The display name of the clip as shown in the timeline.
+*/
+
 QString QmlProducer::name()
 {
     return Util::producerTitle(m_producer);
 }
 
-QVariant QmlProducer::audioLevels()
+/*!
+    \qmlproperty bool Producer::isAudio
+    \brief Whether this clip should be treated as audio.
+
+    True when \c video_index is \c -1 (for example a detached audio clip),
+    when the producer is an audio track, or when the clip is on an audio track.
+*/
+
+bool QmlProducer::isAudio()
 {
     if (!m_producer.is_valid())
-        return QVariant();
-    if (m_producer.get_data(kAudioLevelsProperty))
-        return QVariant::fromValue(*((QVariantList *) m_producer.get_data(kAudioLevelsProperty)));
-    else
-        return QVariant();
+        return false;
+
+    // Detached audio / audio-only media
+    if (m_producer.get("video_index") && m_producer.get_int("video_index") == -1)
+        return true;
+
+    // Selected audio track
+    if (m_producer.get_int(kAudioTrackProperty))
+        return true;
+
+    auto isAudioTrack = [](int trackIndex) {
+        auto *dock = MAIN.timelineDock();
+        if (!dock)
+            return false;
+        const auto &tracks = dock->model()->trackList();
+        return trackIndex >= 0 && trackIndex < tracks.size()
+               && tracks.at(trackIndex).type == AudioTrackType;
+    };
+
+    // Timeline clip: "_shotcut:multitrack-item" is "clipIndex:trackIndex"
+    if (const char *item = m_producer.get(kMultitrackItemProperty)) {
+        const auto parts = QString::fromLatin1(item).split(QLatin1Char(':'));
+        if (parts.size() == 2)
+            return isAudioTrack(parts.at(1).toInt());
+    }
+
+    if (m_producer.property_exists(kTrackIndexProperty))
+        return isAudioTrack(m_producer.get_int(kTrackIndexProperty));
+
+    return false;
 }
+
+/*!
+    \qmlproperty string Producer::audioIndex
+    \brief The producer's \c audio_index property.
+
+    Empty when the producer has no \c audio_index (for example image or color).
+    \c -1 when audio is disabled. A stream index or \c all when the clip has audio.
+*/
+
+/*!
+    \qmlproperty bool Producer::isAdjustment
+    \brief Whether this clip is an adjustment clip (\c meta.fx_cut).
+*/
+
+bool QmlProducer::isAdjustment()
+{
+    return m_producer.is_valid() && m_producer.get_int("meta.fx_cut");
+}
+
+const QByteArray *QmlProducer::audioLevels()
+{
+    if (!m_producer.is_valid())
+        return nullptr;
+    return static_cast<const QByteArray *>(m_producer.get_data(kAudioLevelsProperty));
+}
+
+/*!
+    \qmlproperty int Producer::fadeIn
+    \brief Duration in frames of the clip's fade-in, or 0 if none.
+*/
 
 int QmlProducer::fadeIn()
 {
@@ -113,8 +277,15 @@ int QmlProducer::fadeIn()
         filter.reset(MLT.getFilter("fadeInBrightness", &m_producer));
     if (!filter || !filter->is_valid())
         filter.reset(MLT.getFilter("fadeInMovit", &m_producer));
+    if (!filter || !filter->is_valid())
+        filter.reset(MLT.getFilter("fadeInVulkan", &m_producer));
     return (filter && filter->is_valid()) ? filter->get_length() : 0;
 }
+
+/*!
+    \qmlproperty int Producer::fadeOut
+    \brief Duration in frames of the clip's fade-out, or 0 if none.
+*/
 
 int QmlProducer::fadeOut()
 {
@@ -125,8 +296,15 @@ int QmlProducer::fadeOut()
         filter.reset(MLT.getFilter("fadeOutBrightness", &m_producer));
     if (!filter || !filter->is_valid())
         filter.reset(MLT.getFilter("fadeOutMovit", &m_producer));
+    if (!filter || !filter->is_valid())
+        filter.reset(MLT.getFilter("fadeOutVulkan", &m_producer));
     return (filter && filter->is_valid()) ? filter->get_length() : 0;
 }
+
+/*!
+    \qmlproperty real Producer::speed
+    \brief The playback speed multiplier of the clip (1.0 = normal speed).
+*/
 
 double QmlProducer::speed()
 {
@@ -164,6 +342,12 @@ void QmlProducer::seek(int position)
     }
 }
 
+/*!
+    \qmlmethod bool Producer::outOfBounds()
+    \brief Returns \c true if the clip's in/out points fall outside the media's
+    available length.
+*/
+
 Q_INVOKABLE bool QmlProducer::outOfBounds()
 {
     return m_position < 0 || m_position > duration();
@@ -181,12 +365,6 @@ void QmlProducer::launchGlaxnimate(const QString &filename) const
     }
 }
 
-void QmlProducer::audioLevelsReady(const QPersistentModelIndex &index)
-{
-    Q_UNUSED(index)
-    emit audioLevelsChanged();
-}
-
 void QmlProducer::remakeAudioLevels()
 {
     AudioLevelsTask::start(m_producer, this, QModelIndex(), true);
@@ -197,6 +375,11 @@ void QmlProducer::remakeAudioLevels(bool isKeyframesVisible)
     if (isKeyframesVisible)
         AudioLevelsTask::start(m_producer, this, QModelIndex());
 }
+
+/*!
+    \qmlproperty real Producer::displayAspectRatio
+    \brief The display aspect ratio (DAR) of the producer's media.
+*/
 
 double QmlProducer::displayAspectRatio()
 {
@@ -211,6 +394,12 @@ double QmlProducer::displayAspectRatio()
     return MLT.profile().dar();
 }
 
+/*!
+    \qmlmethod string Producer::get(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a string.
+    If time \a position is \c -1, returns the current value.
+*/
+
 QString QmlProducer::get(QString name, int position)
 {
     if (m_producer.is_valid()) {
@@ -224,6 +413,12 @@ QString QmlProducer::get(QString name, int position)
     }
 }
 
+/*!
+    \qmlmethod real Producer::getDouble(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a floating-point number.
+    If time \a position is \c -1, returns the current value.
+*/
+
 double QmlProducer::getDouble(QString name, int position)
 {
     if (m_producer.is_valid()) {
@@ -235,6 +430,12 @@ double QmlProducer::getDouble(QString name, int position)
         return 0.0;
     }
 }
+
+/*!
+    \qmlmethod rect Producer::getRect(string name, int position = -1)
+    \brief Returns the value of MLT property \a name as a \c rect.
+    If time \a position is \c -1, returns the current value.
+*/
 
 QRectF QmlProducer::getRect(QString name, int position)
 {

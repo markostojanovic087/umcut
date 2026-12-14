@@ -20,11 +20,12 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("GPS Text")
-    keywords: qsTr('gpx', 'search keywords for the GPS Text video filter') + ' gps text #rgba'
+    keywords: qsTr('gpx', 'search keywords for the GPS Text video filter') + ' gps text #rgba #10bit'
     mlt_service: 'gpstext'
     qml: 'ui.qml'
     vui: 'vui.qml'
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/gps-text-video-filter/29278/1'
 
     keyframes {
         allowAnimateIn: true

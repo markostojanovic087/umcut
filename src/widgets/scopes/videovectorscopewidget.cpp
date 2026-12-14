@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2022 Meltytech, LLC
+ * Copyright (c) 2019-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -38,6 +38,7 @@ VideoVectorScopeWidget::VideoVectorScopeWidget()
 {
     LOG_DEBUG() << "begin";
     setMouseTracking(true);
+    setWhatsThis("https://forum.shotcut.org/t/video-vector-scope/15653/1");
     profileChanged();
     connect(&QmlProfile::singleton(), SIGNAL(profileChanged()), this, SLOT(profileChanged()));
     LOG_DEBUG() << "end";
@@ -103,13 +104,14 @@ void VideoVectorScopeWidget::refreshScope(const QSize &size, bool full)
     int width = m_frame.get_image_width();
     int height = m_frame.get_image_height();
 
-    if (m_frame.is_valid() && width && height) {
+    const uint8_t *src = (m_frame.is_valid() && width && height)
+                             ? m_frame.get_image(mlt_image_yuv420p)
+                             : nullptr;
+    if (src) {
         if (m_renderImg.width() != 256) {
             m_renderImg = QImage(256, 256, QImage::Format_RGBX8888);
         }
         m_renderImg.fill(0);
-
-        const uint8_t *src = m_frame.get_image(mlt_image_yuv420p);
         const uint8_t *uSrc = src + (width * height);
         const uint8_t *vSrc = uSrc + (width * height / 4);
         uint8_t *dst = m_renderImg.scanLine(0);

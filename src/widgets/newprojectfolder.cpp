@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2024 Meltytech, LLC
+ * Copyright (c) 2018-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -114,8 +114,20 @@ bool NewProjectFolder::event(QEvent *event)
 
 void NewProjectFolder::updateRecentProjects()
 {
+    auto projects = Settings.projects();
+    projects.removeIf([](const QString &filePath) {
+        const QString parent = QFileInfo(filePath).absolutePath();
+        const QString grandparent = QFileInfo(parent).absolutePath();
+
+        // Remove if the file is missing but the grandparent directory is present.
+        // That prevents removal due to an unmounted volume, but also handles
+        // when there is a project folder.
+        return !QFile::exists(filePath) && QFile::exists(grandparent);
+    });
+    Settings.setProjects(projects);
+
     m_model.clear();
-    for (auto &s : Settings.projects()) {
+    for (auto &s : projects) {
         if (!s.isEmpty()) {
             QStandardItem *item = new QStandardItem(Util::baseName(s));
             item->setToolTip(QDir::toNativeSeparators(s));
@@ -215,6 +227,14 @@ void NewProjectFolder::on_startButton_clicked()
         return;
     }
 
+    if (projectName.contains('?')) {
+        QMessageBox::warning(this,
+                             ui->newProjectLabel->text(),
+                             tr("The project name cannot include '?'."));
+        ui->startButton->setDisabled(true);
+        return;
+    }
+
     if (projectName.endsWith(".mlt"))
         projectName = projectName.mid(0, projectName.length() - 4);
     else
@@ -282,18 +302,28 @@ void NewProjectFolder::on_recentListView_clicked(const QModelIndex &index)
 
 void NewProjectFolder::setColors()
 {
+    const auto highlight = QPalette().color(QPalette::Highlight).name();
+    const auto highlightedText = QPalette().color(QPalette::HighlightedText).name();
+    const QString frameStyle = QString("QFrame#%1 { border: 4px solid %2; border-radius: 8px; }");
+    ui->frame->setStyleSheet(frameStyle.arg("frame", highlight));
+    ui->frame_2->setStyleSheet(frameStyle.arg("frame_2", highlight));
+
+    const QString labelStyle = QString("QLabel {"
+                                       " background-color: %1;"
+                                       " color: %2;"
+                                       " font-weight: bold;"
+                                       " margin: -4px -4px 0px -4px;"
+                                       " border-top-left-radius: 8px;"
+                                       " border-top-right-radius: 8px;"
+                                       "}")
+                                   .arg(highlight, highlightedText);
+    ui->newProjectLabel->setStyleSheet(labelStyle);
+    ui->newProjectLabel_2->setStyleSheet(labelStyle);
+
     QPalette palette = ui->frame->palette();
-
-    palette.setColor(QPalette::WindowText, QPalette().color(QPalette::Highlight));
-    ui->frame->setPalette(palette);
-    ui->frame_2->setPalette(palette);
-
     palette.setColor(QPalette::WindowText, QPalette().color(QPalette::WindowText));
     ui->widget->setPalette(palette);
     ui->widget_2->setPalette(palette);
-
-    Util::setColorsToHighlight(ui->newProjectLabel);
-    Util::setColorsToHighlight(ui->newProjectLabel_2);
 }
 
 void NewProjectFolder::setProjectFolderButtonText(const QString &text)

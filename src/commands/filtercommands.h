@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2024 Meltytech, LLC
+ * Copyright (c) 2021-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -21,7 +21,7 @@
 #include "models/attachedfiltersmodel.h"
 
 #include <MltProducer.h>
-#include <MltService.h>
+#include <MltProperties.h>
 #include <QString>
 #include <QUndoCommand>
 #include <QUuid>
@@ -50,6 +50,7 @@ public:
         AddSetLast,
     } AddType;
     AddCommand(AttachedFiltersModel &model,
+               Mlt::Producer &producer,
                const QString &name,
                Mlt::Service &service,
                int row,
@@ -65,7 +66,9 @@ protected:
 private:
     AttachedFiltersModel &m_model;
     std::vector<int> m_rows;
-    std::vector<Mlt::Service> m_services;
+    std::vector<QString> m_serviceNames;
+    std::vector<Mlt::Properties> m_serviceProperties;
+    std::vector<mlt_service_type> m_serviceTypes;
     Mlt::Producer m_producer;
     QUuid m_producerUuid;
     AddType m_type;
@@ -75,6 +78,7 @@ class RemoveCommand : public QUndoCommand
 {
 public:
     RemoveCommand(AttachedFiltersModel &model,
+                  Mlt::Producer &producer,
                   const QString &name,
                   Mlt::Service &service,
                   int row,
@@ -95,6 +99,7 @@ class MoveCommand : public QUndoCommand
 {
 public:
     MoveCommand(AttachedFiltersModel &model,
+                Mlt::Producer &producer,
                 const QString &name,
                 int fromRow,
                 int toRow,
@@ -117,6 +122,7 @@ class DisableCommand : public QUndoCommand
 {
 public:
     DisableCommand(AttachedFiltersModel &model,
+                   Mlt::Producer &producer,
                    const QString &name,
                    int row,
                    bool disabled,
@@ -134,6 +140,29 @@ private:
     Mlt::Producer m_producer;
     QUuid m_producerUuid;
     bool m_disabled;
+};
+
+// For explicit API edits; interactive filter UIs use QmlFilter's UndoParameterCommand tracking.
+class SetParametersCommand : public QUndoCommand
+{
+public:
+    SetParametersCommand(AttachedFiltersModel &model,
+                         Mlt::Producer &producer,
+                         const QString &name,
+                         int row,
+                         Mlt::Properties &values,
+                         QUndoCommand *parent = 0);
+    void redo();
+    void undo();
+
+private:
+    void apply(Mlt::Properties &values);
+
+    AttachedFiltersModel &m_model;
+    QUuid m_producerUuid;
+    int m_row;
+    Mlt::Properties m_oldParameters;
+    Mlt::Properties m_newParameters;
 };
 
 class PasteCommand : public QUndoCommand

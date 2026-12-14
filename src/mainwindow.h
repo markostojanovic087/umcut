@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -45,6 +45,7 @@ class QUndoStack;
 class QActionGroup;
 class FilterController;
 class ScopeController;
+class ElementsDock;
 class FilesDock;
 class FiltersDock;
 class TimelineDock;
@@ -54,6 +55,14 @@ class KeyframesDock;
 class MarkersDock;
 class NotesDock;
 class SubtitlesDock;
+class CoproducerDock;
+class ScreenCapture;
+class HdrPreviewWindow;
+namespace Shotcut {
+namespace Mcp {
+class McpServer;
+}
+} // namespace Shotcut
 
 class MainWindow : public QMainWindow
 {
@@ -64,7 +73,7 @@ public:
 
     static MainWindow &singleton();
     ~MainWindow();
-    void open(Mlt::Producer *producer);
+    void open(Mlt::Producer *producer, bool play = true);
     bool continueModified();
     bool continueJobsRunning();
     QUndoStack *undoStack() const;
@@ -84,6 +93,7 @@ public:
     QString fileName() const { return m_currentFile; }
     bool isSourceClipMyProject(QString resource = MLT.resource(), bool withDialog = true);
     bool keyframesDockIsVisible() const;
+    Player *player() const { return m_player; }
 
     void keyPressEvent(QKeyEvent *);
     void keyReleaseEvent(QKeyEvent *);
@@ -111,9 +121,11 @@ public:
     void getSelectionRange(int *start, int *end);
     Mlt::Playlist *binPlaylist();
     void showInFiles(const QString &filePath);
+    void turnOffHardwareDecoder();
 
 signals:
     void audioChannelsChanged();
+    void processingModeChanged();
     void producerOpened(bool withReopen = true);
     void profileChanged();
     void openFailed(QString);
@@ -121,6 +133,7 @@ signals:
     void renameRequested();
     void serviceInChanged(int delta, Mlt::Service *);
     void serviceOutChanged(int delta, Mlt::Service *);
+    void windowShown();
 
 protected:
     MainWindow();
@@ -130,6 +143,7 @@ protected:
     void closeEvent(QCloseEvent *);
     void showEvent(QShowEvent *);
     void hideEvent(QHideEvent *event);
+    void resizeEvent(QResizeEvent *event);
 
 private:
     void connectFocusSignals();
@@ -146,6 +160,7 @@ private:
     void setupSettingsMenu();
     void setupOpenOtherMenu();
     void setupActions();
+    void mirrorViewActionShortcuts();
     QAction *addProfile(QActionGroup *actionGroup, const QString &desc, const QString &name);
     QAction *addLayout(QActionGroup *actionGroup, const QString &name);
     void readPlayerSettings();
@@ -158,8 +173,10 @@ private:
     void changeDeinterlacer(bool checked, const char *method);
     void changeInterpolation(bool checked, const char *method);
     bool checkAutoSave(QString &url);
+    bool saveConvertedXmlFile(MltXmlChecker &checker, QString &fileName);
     bool saveRepairedXmlFile(MltXmlChecker &checker, QString &fileName);
     void setAudioChannels(int channels);
+    void setProcessingMode(ShotcutSettings::ProcessingMode mode);
     void showSaveError();
     void setPreviewScale(int scale);
     void setVideoModeMenu();
@@ -171,6 +188,9 @@ private:
     void backupPeriodically();
     bool confirmProfileChange();
     bool confirmRestartExternalMonitor();
+    void resetFilterMenuIfNeeded();
+    void updateDecklinkActions();
+    void syncTimelineKeyframesZoom(double scale);
 
     Ui::MainWindow *ui;
     Player *m_player;
@@ -186,7 +206,6 @@ private:
     QDockWidget *m_historyDock;
     QActionGroup *m_profileGroup;
     QActionGroup *m_externalGroup;
-    QActionGroup *m_decklinkGammaGroup{nullptr};
     QActionGroup *m_keyerGroup;
     QActionGroup *m_layoutGroup;
     QActionGroup *m_previewScaleGroup;
@@ -194,7 +213,7 @@ private:
     FilterController *m_filterController;
     ScopeController *m_scopeController;
     QMenu *m_customProfileMenu;
-    QMenu *m_decklinkGammaMenu{nullptr};
+    QAction *m_decklinkHdrAction{nullptr};
     QMenu *m_keyerMenu;
     QStringList m_multipleFiles;
     bool m_multipleFilesLoading;
@@ -210,14 +229,21 @@ private:
     KeyframesDock *m_keyframesDock;
     QDateTime m_clipboardUpdatedAt;
     QDateTime m_sourceUpdatedAt;
+    QDateTime m_lastBackupDateTime;
     MarkersDock *m_markersDock;
     NotesDock *m_notesDock;
     SubtitlesDock *m_subtitlesDock;
+    CoproducerDock *m_coproducerDock;
+    Shotcut::Mcp::McpServer *m_mcpServer = nullptr;
     std::unique_ptr<QWidget> m_producerWidget;
     FilesDock *m_filesDock;
+    ElementsDock *m_elementsDock;
+    ScreenCapture *m_screenCapture;
+    HdrPreviewWindow *m_hdrPreviewWindow{nullptr};
+    bool m_syncingZoom{false};
 
 public slots:
-    bool isCompatibleWithGpuMode(MltXmlChecker &checker);
+    bool isCompatibleWithProcessingMode(MltXmlChecker &checker, QString &fileName, bool &converted);
     bool isXmlRepaired(MltXmlChecker &checker, QString &fileName);
     bool open(QString url,
               const Mlt::Properties * = nullptr,
@@ -243,6 +269,7 @@ public slots:
     void onShuttle(float x);
     void onPropertiesDockTriggered(bool checked = true);
     void onFiltersDockTriggered(bool checked = true);
+    void onElementsDockTriggered(bool checked = true);
     bool on_actionSave_triggered();
     void onCreateOrEditFilterOnOutput(Mlt::Filter *filter, const QStringList &key_properties);
     void showSettingsMenu() const;
@@ -264,6 +291,7 @@ private slots:
     void onMarkersDockTriggered(bool = true);
     void onNotesDockTriggered(bool = true);
     void onSubtitlesDockTriggered(bool = true);
+    void onCoproducerDockTriggered(bool = true);
     void onFilesDockTriggered(bool = true);
     void onPlaylistCreated();
     void onPlaylistLoaded();
@@ -281,8 +309,6 @@ private slots:
     void onFilterModelChanged();
     void updateMarkers();
     void updateThumbnails();
-    void on_actionUndo_triggered();
-    void on_actionRedo_triggered();
     void on_actionFAQ_triggered();
     void on_actionForum_triggered();
     void on_actionEnterFullScreen_triggered();
@@ -293,7 +319,6 @@ private slots:
     void on_actionChannels4_triggered(bool checked);
     void on_actionChannels6_triggered(bool checked);
     void on_actionOneField_triggered(bool checked);
-    void on_actionLinearBlend_triggered(bool checked);
     void on_actionYadifTemporal_triggered(bool checked);
     void on_actionYadifSpatial_triggered(bool checked);
     void on_actionBwdif_triggered(bool checked);
@@ -302,9 +327,9 @@ private slots:
     void on_actionBicubic_triggered(bool checked);
     void on_actionHyper_triggered(bool checked);
     void on_actionJack_triggered(bool checked);
-    void on_actionGPU_triggered(bool checked);
+    void onHdrPreviewToggled(bool checked);
     void onExternalTriggered(QAction *);
-    void onDecklinkGammaTriggered(QAction *);
+    void onDecklinkHdrMetadataTriggered();
     void onKeyerTriggered(QAction *);
     void onProfileTriggered(QAction *);
     void onProfileChanged();
@@ -337,6 +362,7 @@ private slots:
 #if !defined(Q_OS_MAC)
     void onDrawingMethodTriggered(QAction *);
 #endif
+    void onGpuAdapterTriggered(QAction *);
     void on_actionResources_triggered();
     void on_actionApplicationLog_triggered();
     void on_actionClose_triggered();
@@ -350,6 +376,8 @@ private slots:
     void on_actionAppDataSet_triggered();
     void on_actionAppDataShow_triggered();
     void on_actionNew_triggered();
+    void on_actionScreenSnapshot_triggered();
+    void on_actionScreenRecording_triggered();
     void on_actionKeyboardShortcuts_triggered();
     void on_actionLayoutLogging_triggered();
     void on_actionLayoutEditing_triggered();
@@ -367,8 +395,10 @@ private slots:
     void onOpenOtherTriggered(QWidget *widget);
     void onOpenOtherFinished(int result);
     void onOpenOtherTriggered();
+    void onHtmlGeneratorTriggered();
     void on_actionClearRecentOnExit_toggled(bool arg1);
     void onSceneGraphInitialized();
+    void adjustMainToolbar();
     void on_actionShowTextUnderIcons_toggled(bool b);
     void on_actionShowSmallIcons_toggled(bool b);
     void onPlaylistInChanged(int in);
@@ -378,6 +408,7 @@ private slots:
     void on_actionPreview540_triggered(bool checked);
     void on_actionPreview720_triggered(bool checked);
     void on_actionPreview1080_triggered(bool checked);
+    void on_actionPreviewHardwareDecoder_triggered(bool checked);
     void on_actionTopics_triggered();
     void on_actionSync_triggered();
     void on_actionUseProxy_triggered(bool checked);
@@ -396,6 +427,8 @@ private slots:
     void on_actionReset_triggered();
     void on_actionBackupSave_triggered();
     void on_actionPauseAfterSeek_triggered(bool checked);
+    void on_actionWhatsThis_triggered();
+    void on_actionLeaveSafeMode_triggered();
 };
 
 #define MAIN MainWindow::singleton()

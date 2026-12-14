@@ -20,10 +20,11 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr('Vibrance')
-    keywords: qsTr('color intensity saturation vibe', 'search keywords for the Vibrance video filter') + ' vibrance #rgba #10bit'
+    keywords: qsTr('color intensity saturation vibe', 'search keywords for the Vibrance video filter') + ' vibrance #rgba #10bit #color'
     mlt_service: 'avfilter.vibrance'
     qml: 'ui.qml'
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/vibrance-video-filter/50882/1'
 
     keyframes {
         allowAnimateIn: true

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2024 Meltytech, LLC
+ * Copyright (c) 2020-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -186,7 +186,7 @@ Shotcut.KeyframableFilter {
     middleValues: [Qt.rgba(0, 0, 0, 0)]
     endValues: [Qt.rgba(0, 0, 0, 0)]
     width: 350
-    height: 250
+    height: 270
     Component.onCompleted: {
         filter.blockSignals = true;
         filter.set(middleValue, defaultRect);
@@ -254,6 +254,10 @@ body { font-family:%1; font-size:72pt; font-weight:normal; font-style:normal; co
                 filter.set(startValue, filter.getRect(rectProperty, 0));
             if (filter.animateOut > 0)
                 filter.set(endValue, filter.getRect(rectProperty, filter.duration - 1));
+            if (filter.animateIn <= 0 && filter.animateOut <= 0)
+                // Fixes a bug in versions before 25.10 that saves this property to XML and
+                // breaks full keyframes
+                filter.resetProperty(specialPresetProperty);
         }
         filter.blockSignals = false;
         setControls();
@@ -377,6 +381,7 @@ body { font-family:%1; font-size:72pt; font-weight:normal; font-style:normal; co
                 filter.startUndoParameterCommand(positionLabel.text);
                 if (checked) {
                     filter.blockSignals = true;
+                    filter.resetProperty(specialPresetProperty);
                     filter.clearSimpleAnimation(rectProperty);
                     filter.blockSignals = false;
                     filter.set(rectProperty, filterRect, getPosition());
@@ -473,6 +478,7 @@ body { font-family:%1; font-size:72pt; font-weight:normal; font-style:normal; co
                 persistentSelection: true
 
                 MouseArea {
+                    enabled: application.OS !== 'Windows'
                     acceptedButtons: Qt.RightButton
                     anchors.fill: parent
                     onClicked: contextMenu.popup()
@@ -501,6 +507,7 @@ body { font-family:%1; font-size:72pt; font-weight:normal; font-style:normal; co
                 persistentSelection: true
 
                 MouseArea {
+                    enabled: application.OS !== 'Windows'
                     acceptedButtons: Qt.RightButton
                     anchors.fill: parent
                     onClicked: contextMenu2.popup()
@@ -546,6 +553,11 @@ body { font-family:%1; font-size:72pt; font-weight:normal; font-style:normal; co
             id: bgcolorKeyframesButton
             onToggled: {
                 filter.startUndoParameterCommand(backgroundColorLabel.text);
+                if (checked) {
+                    filter.blockSignals = true;
+                    filter.resetProperty(specialPresetProperty);
+                    filter.blockSignals = false;
+                }
                 toggleKeyframes(checked, 'bgcolour', Qt.color(bgColor.value));
                 filter.endUndoCommand();
             }

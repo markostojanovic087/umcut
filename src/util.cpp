@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,6 +17,7 @@
 
 #include "util.h"
 
+#include "FlatpakWrapperGenerator.h"
 #include "Logger.h"
 #include "dialogs/transcodedialog.h"
 #include "mainwindow.h"
@@ -26,6 +27,8 @@
 #include "shotcut_mlt_properties.h"
 #include "transcoder.h"
 #include <MltChain.h>
+#include <MltFilter.h>
+#include <MltLink.h>
 #include <MltProducer.h>
 
 #include <QApplication>
@@ -41,6 +44,9 @@
 #include <QMediaDevices>
 #include <QMessageBox>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QStorageInfo>
 #include <QStringList>
 #include <QTemporaryFile>
@@ -55,10 +61,18 @@
 #include <windows.h>
 #endif
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_AMD64)
+#include <immintrin.h>
+#endif
+
 #ifdef Q_OS_MAC
-static const unsigned int kLowMemoryThresholdPercent = 10U;
+static constexpr unsigned int kLowMemoryThresholdPercent = 10U;
 #else
-static const unsigned int kLowMemoryThresholdKB = 256U * 1024U;
+static constexpr unsigned int kLowMemoryThresholdKB = 256U * 1024U;
 #endif
 static const qint64 kFreeSpaceThesholdGB = 25LL * 1024 * 1024 * 1024;
 
@@ -80,22 +94,31 @@ void Util::setColorsToHighlight(QWidget *widget, QPalette::ColorRole role)
 {
     if (role == QPalette::Base) {
         widget->setStyleSheet("QLineEdit {"
-                              "font-weight: bold;"
-                              "background-color: palette(highlight);"
-                              "color: palette(highlighted-text);"
-                              "selection-background-color: palette(alternate-base);"
-                              "selection-color: palette(text);"
+                              " background-color: palette(highlight);"
+                              " color: palette(highlighted-text);"
+                              " selection-background-color: palette(alternate-base);"
+                              " selection-color: palette(text);"
+                              " font-weight: bold;"
+                              " padding-top: 3px;"
+                              " padding-bottom: 2px;"
+                              " border-radius: 11px;"
                               "}"
                               "QLineEdit:hover {"
-                              "border: 2px solid palette(button-text);"
+                              " border: 2px solid palette(button-text);"
                               "}");
     } else {
-        QPalette palette = QApplication::palette();
-        palette.setColor(role, palette.color(palette.Highlight));
-        palette.setColor(role == QPalette::Button ? QPalette::ButtonText : QPalette::WindowText,
-                         palette.color(palette.HighlightedText));
-        widget->setPalette(palette);
-        widget->setAutoFillBackground(true);
+        const auto highlight = QPalette().color(QPalette::Highlight).name();
+        const auto text = QPalette().color(QPalette::HighlightedText).name();
+        const QString style = QString("QWidget {"
+                                      " background-color: %1;"
+                                      " color: %2;"
+                                      " font-weight: bold;"
+                                      " padding-top: 4px;"
+                                      " padding-bottom: 3px;"
+                                      " border-radius: 11px;"
+                                      "}")
+                                  .arg(highlight, text);
+        widget->setStyleSheet(style);
     }
 }
 
@@ -126,7 +149,7 @@ void Util::showInFolder(const QString &path)
     if (!QProcess::execute("/usr/bin/osascript", args))
         return;
 #endif
-    QDesktopServices::openUrl(QUrl::fromLocalFile(info.isDir() ? path : info.path()));
+    Util::openUrl(QUrl::fromLocalFile(info.isDir() ? path : info.path()));
 }
 
 bool Util::warnIfNotWritable(const QString &filePath, QWidget *parent, const QString &caption)
@@ -166,6 +189,31 @@ QString Util::producerTitle(const Mlt::Producer &producer)
     if (p.get(kShotcutCaptionProperty))
         return QString::fromUtf8(p.get(kShotcutCaptionProperty));
     return Util::baseName(ProxyManager::resource(p));
+}
+
+QString Util::clipDisplayName(Mlt::Producer *producer)
+{
+    if (!producer || !producer->is_valid())
+        return QString();
+
+    QString result = QString::fromUtf8(producer->get(kShotcutCaptionProperty)).trimmed();
+    if (!result.isEmpty() && result != QStringLiteral("<producer>"))
+        return result;
+
+    result = Util::baseName(ProxyManager::resource(*producer));
+    if (!result.isEmpty() && result != QStringLiteral("<producer>")) {
+        if (!::qstrcmp(producer->get("mlt_service"), "timewarp")) {
+            double speed = ::qAbs(producer->get_double("warp_speed"));
+            result = QStringLiteral("%1 (%2x)").arg(result).arg(speed);
+        }
+        return result;
+    }
+
+    result = QString::fromUtf8(producer->get("mlt_service")).trimmed();
+    if (!result.isEmpty() && result != QStringLiteral("<producer>"))
+        return result;
+
+    return QStringLiteral("Producer");
 }
 
 QString Util::removeFileScheme(QUrl &url, bool fromPercentEncoding)
@@ -459,19 +507,16 @@ QString Util::getHash(Mlt::Properties &properties)
     return hash;
 }
 
-bool Util::hasDriveLetter(const QString &path)
+QColorDialog::ColorDialogOptions Util::getColorDialogOptions()
 {
-    auto driveSeparators = path.mid(1, 2);
-    return driveSeparators == ":/" || driveSeparators == ":\\";
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    return QColorDialog::DontUseNativeDialog;
+#endif
+    return QColorDialog::ColorDialogOptions();
 }
 
 QFileDialog::Options Util::getFileDialogOptions()
 {
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-    if (qEnvironmentVariableIsSet("SNAP") || qEnvironmentVariableIsSet("GNOME_SHELL_SESSION_MODE")) {
-        return QFileDialog::DontUseNativeDialog;
-    }
-#endif
     return QFileDialog::Options();
 }
 
@@ -543,18 +588,6 @@ bool Util::isMemoryLow()
     LOG_INFO() << "available RAM = " << availableKB << "KB";
     return availableKB < kLowMemoryThresholdKB;
 #endif
-}
-
-QString Util::removeQueryString(const QString &s)
-{
-    auto i = s.lastIndexOf("\\?");
-    if (i < 0) {
-        i = s.lastIndexOf("%5C?");
-    }
-    if (i > 0) {
-        return s.left(i);
-    }
-    return s;
 }
 
 int Util::greatestCommonDivisor(int m, int n)
@@ -695,7 +728,7 @@ void Util::passProducerProperties(Mlt::Producer *src, Mlt::Producer *dst)
     dst->pass_list(*src,
                    "audio_index, video_index, astream, vstream, force_aspect_ratio,"
                    "video_delay, force_progressive, force_tff, force_full_range, color_range, "
-                   "warp_pitch, rotate," kAspectRatioNumerator "," kAspectRatioDenominator
+                   "warp_pitch, rotate, lut," kAspectRatioNumerator "," kAspectRatioDenominator
                    "," kShotcutHashProperty "," kPlaylistIndexProperty
                    "," kShotcutSkipConvertProperty "," kCommentProperty
                    "," kDefaultAudioIndexProperty "," kShotcutCaptionProperty
@@ -799,7 +832,7 @@ QString Util::trcString(int trc)
     return trcString;
 }
 
-bool Util::trcIsCompatible(int trc)
+bool Util::trcIsSdrCompatible(int trc)
 {
     // Transfer characteristics > SMPTE240M Probably need conversion except IEC61966-2-4 is OK
     return trc <= 7 || trc == 11 || trc == 13 || trc == 14 || trc == 15 || trc == 18;
@@ -811,7 +844,7 @@ QString Util::getConversionAdvice(Mlt::Producer *producer)
     producer->probe();
     QString resource = Util::GetFilenameFromProducer(producer);
     int trc = producer->get_int("meta.media.color_trc");
-    if (!Util::trcIsCompatible(trc)) {
+    if (!Settings.isHdrCompatibleProcessingMode() && !Util::trcIsSdrCompatible(trc)) {
         QString trcString = Util::trcString(trc);
         LOG_INFO() << resource << "Probable HDR" << trcString;
         advice = QObject::tr("This file uses color transfer characteristics %1, which may result "
@@ -852,7 +885,8 @@ void Util::offerSingleFileConversion(QString &message, Mlt::Producer *producer, 
                parent);
     dialog.setWindowModality(QmlApplication::dialogModality());
     dialog.showCheckBox();
-    dialog.set709Convert(!Util::trcIsCompatible(producer->get_int("meta.media.color_trc")));
+    dialog.set709Convert(!Settings.isHdrCompatibleProcessingMode()
+                         && !Util::trcIsSdrCompatible(producer->get_int("meta.media.color_trc")));
     dialog.showSubClipCheckBox();
     LOG_DEBUG() << "in" << producer->get_in() << "out" << producer->get_out() << "length"
                 << producer->get_length() - 1;
@@ -864,6 +898,29 @@ void Util::offerSingleFileConversion(QString &message, Mlt::Producer *producer, 
     Transcoder transcoder;
     transcoder.addProducer(producer);
     transcoder.convert(dialog);
+
+    if (dialog.result() == QDialog::Accepted) {
+        // Switch to SDR if converting.
+        if (MLT.isHDR() && MLT.profile().is_explicit()) {
+            MLT.setColorTrc(QString());
+            MLT.consumerChanged();
+        }
+    } else if (MLT.isHDR() && Settings.showHdrPlayerWarning()) {
+        QMessageBox warning(QMessageBox::Warning,
+                            QApplication::applicationName(),
+                            QObject::tr(
+                                "<p>The embedded player does not accurately display HDR.</p>"
+                                "<p>Use <b>Player > External Monitor > Preview Window (HDR)</b> "
+                                "or DeckLink on an HDR screen.</p>"),
+                            QMessageBox::Ok,
+                            parent);
+        warning.setWindowModality(QmlApplication::dialogModality());
+        auto *cb = new QCheckBox(QObject::tr("Do not show this anymore."));
+        warning.setCheckBox(cb);
+        warning.exec();
+        if (cb->isChecked())
+            Settings.setShowHdrPlayerWarning(false);
+    }
 }
 
 double Util::getAndroidFrameRate(Mlt::Producer *producer)
@@ -893,7 +950,7 @@ Mlt::Producer Util::openMltVirtualClip(const QString &path)
 {
     Mlt::Producer xmlProducer(nullptr, "xml-clip", path.toUtf8().constData());
     QScopedPointer<Mlt::Profile> testProfile(xmlProducer.profile());
-    if (Settings.playerGPU() && MLT.profile().is_explicit()) {
+    if (Settings.isMovit() && MLT.profile().is_explicit()) {
         if (testProfile->width() != MLT.profile().width()
             || testProfile->height() != MLT.profile().height()
             || Util::isFpsDifferent(MLT.profile().fps(), testProfile->fps())) {
@@ -904,7 +961,7 @@ Mlt::Producer Util::openMltVirtualClip(const QString &path)
         Mlt::Chain chain(MLT.profile());
         chain.set_source(xmlProducer);
         chain.attach_normalizers();
-        chain.get_length_time(mlt_time_clock);
+        chain.set("length", chain.get_length_time(mlt_time_clock));
         chain.set(kShotcutVirtualClip, 1);
         chain.set("resource", path.toUtf8().constData());
         return chain;
@@ -950,4 +1007,439 @@ std::string Util::splitSentence(const std::string &sentence)
     std::string firstHalf = sentence.substr(0, splitPosition);
     std::string secondHalf = sentence.substr(splitPosition + 1);
     return firstHalf + '\n' + secondHalf;
+}
+
+bool Util::installFlatpakWrappers(QWidget *parent)
+{
+    if (!Settings.askFlatpakWrappers())
+        return false;
+    QMessageBox dialog(QMessageBox::Question,
+                       qApp->applicationName(),
+                       parent->tr(
+                           "<p>Do you want use a Flatpak?</p>"
+                           "<p>Click <b>Yes</b> to install/update the Flatpak wrapper scripts "
+                           "in\n<b>Files > Home > Flatpaks</b>.</p>"
+                           "<p>Tip: Add <b><tt>~/Flatpaks</tt></b> to your <b><tt>$PATH</tt></b> "
+                           "to make them more "
+                           "convenient on the command line.</p>"),
+                       QMessageBox::No | QMessageBox::Yes,
+                       parent);
+    dialog.setCheckBox(new QCheckBox(parent->tr("Do not show this anymore.")));
+    dialog.setWindowModality(QmlApplication::dialogModality());
+    dialog.setDefaultButton(QMessageBox::Yes);
+    dialog.setEscapeButton(QMessageBox::No);
+    int r = dialog.exec();
+    if (dialog.checkBox()->isChecked())
+        Settings.setAskFlatpakWrappers(false);
+    if (r == QMessageBox::Yes) {
+        FlatpakWrapperGenerator flatpaks;
+        const auto ls = QStandardPaths::standardLocations(QStandardPaths::HomeLocation);
+        auto home = QDir(ls.first());
+        const auto subdir = QStringLiteral("Flatpaks");
+        if (!home.cd(subdir)) {
+            if (home.mkdir(subdir))
+                home.cd(subdir);
+            else
+                return false;
+        }
+        flatpaks.setOutputDir(home.absolutePath());
+        flatpaks.setForce(true);
+        flatpaks.generateAllInstalled();
+        return true;
+    }
+    return false;
+}
+
+QString Util::getExecutable(QWidget *parent)
+{
+    QString dir;
+    QString filter;
+#if defined(Q_OS_WIN)
+    dir = QStringLiteral("C:/ProgramData/Microsoft/Windows/Start Menu/Programs");
+    filter = parent->tr("Executable Files (*.exe);;All Files (*)");
+#elif defined(Q_OS_MAC)
+    const auto ls = QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation);
+    LOG_DEBUG() << ls;
+    dir = ls.last();
+#elif defined(Q_OS_LINUX)
+    if (Util::installFlatpakWrappers(parent)) {
+        const auto ls = QStandardPaths::standardLocations(QStandardPaths::HomeLocation);
+        auto home = QDir(ls.first());
+        home.cd("Flatpaks");
+        dir = home.absolutePath();
+    } else {
+        dir = QStringLiteral("/usr/bin");
+    }
+#endif
+    return QFileDialog::getOpenFileName(MAIN.window(),
+                                        parent->tr("Choose Executable"),
+                                        dir,
+                                        filter,
+                                        nullptr,
+                                        Util::getFileDialogOptions());
+}
+
+QPair<bool, bool> Util::dockerStatus(const QString &imageName)
+{
+    // Check if docker executable is available by running 'docker --version'.
+    QProcess proc;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("LD_LIBRARY_PATH");
+    proc.setProcessEnvironment(env);
+#endif
+    proc.start(Settings.dockerPath(), {"--version"});
+    if (!proc.waitForStarted(1000)) {
+        return qMakePair(false, false);
+    }
+    // Keep the timeout short to avoid UI stall.
+    if (!proc.waitForFinished(2000)) {
+        proc.kill();
+        return qMakePair(false, false);
+    }
+    bool dockerOk = proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    if (!dockerOk) {
+        return qMakePair(false, false);
+    }
+    if (imageName.isEmpty()) {
+        return qMakePair(true, false);
+    }
+
+    // Query local images for the given name (may include tag). We avoid pulling.
+    // Use 'docker image inspect <imageName>' which returns 0 if present.
+    QProcess procImage;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    env = QProcessEnvironment::systemEnvironment();
+    env.remove("LD_LIBRARY_PATH");
+    procImage.setProcessEnvironment(env);
+#endif
+    procImage.start(Settings.dockerPath(), {"image", "inspect", imageName});
+    if (!procImage.waitForStarted(1000)) {
+        return qMakePair(true, false);
+    }
+    if (!procImage.waitForFinished(5000)) { // allow a bit more time here
+        procImage.kill();
+        return qMakePair(true, false);
+    }
+    bool imageOk = procImage.exitStatus() == QProcess::NormalExit && procImage.exitCode() == 0;
+    return qMakePair(true, imageOk);
+}
+
+// Helper to extract digest from 'docker manifest inspect' output.
+static QString digestFromManifestInspect(const QByteArray &json)
+{
+    auto s = QString::fromUtf8(json);
+    auto idx = s.indexOf("sha256:");
+    if (idx >= 0 && idx + 71 <= s.size()) {
+        return s.mid(idx, 71);
+    }
+    return QString();
+}
+
+static QSet<QString> dockerCurrentState;
+
+bool Util::isDockerImageCurrent(const QString &imageRef)
+{
+    if (imageRef.isEmpty()) {
+        return false;
+    }
+
+    // TODO: This comparison is not working outside of the machine on which I built the image.
+    // In the meantime, use check once per session per image ref.
+    if (dockerCurrentState.contains(imageRef))
+        return true;
+    dockerCurrentState << imageRef;
+    return false;
+
+    // Inspect (local/remote combined behavior) - this is a simplistic approach.
+    QProcess localProc;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("LD_LIBRARY_PATH");
+    localProc.setProcessEnvironment(env);
+#endif
+    localProc.start(Settings.dockerPath(), {"image", "inspect", imageRef});
+    if (!localProc.waitForStarted(1000) || !localProc.waitForFinished(4000)) {
+        if (localProc.state() != QProcess::NotRunning)
+            localProc.kill();
+    }
+    QString localDigest;
+    if (localProc.exitStatus() == QProcess::NormalExit && localProc.exitCode() == 0) {
+        localDigest = digestFromManifestInspect(localProc.readAllStandardOutput());
+    }
+
+    // Run again expecting remote freshness (will hit registry) without pulling.
+    QProcess remoteProc;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    env = QProcessEnvironment::systemEnvironment();
+    env.remove("LD_LIBRARY_PATH");
+    remoteProc.setProcessEnvironment(env);
+#endif
+    remoteProc.start(Settings.dockerPath(), {"manifest", "inspect", imageRef});
+    if (!remoteProc.waitForStarted(1000) || !remoteProc.waitForFinished(15000)) {
+        if (remoteProc.state() != QProcess::NotRunning)
+            remoteProc.kill();
+        return false;
+    }
+    if (remoteProc.exitStatus() != QProcess::NormalExit || remoteProc.exitCode() != 0) {
+        return false;
+    }
+    auto remoteDigest = digestFromManifestInspect(remoteProc.readAllStandardOutput());
+    return !remoteDigest.isEmpty() && !localDigest.isEmpty() && localDigest == remoteDigest;
+}
+
+void Util::isDockerImageCurrentAsync(const QString &imageRef,
+                                     QObject *receiver,
+                                     std::function<void(bool)> callback)
+{
+    if (!callback) {
+        return; // nothing to do
+    }
+    if (imageRef.isEmpty()) {
+        callback(false);
+        return;
+    }
+
+    // TODO: This comparison is not working outside of the machine on which I built the image.
+    // In the meantime, use check once per session per image ref.
+    if (dockerCurrentState.contains(imageRef)) {
+        callback(true);
+        return;
+    }
+    dockerCurrentState << imageRef;
+    callback(false);
+    return;
+
+    auto emitResult = [callback](bool result) {
+        QMetaObject::invokeMethod(
+            qApp, [callback, result]() { callback(result); }, Qt::QueuedConnection);
+    };
+
+    // Start with local inspect.
+    auto *localProc = new QProcess(receiver);
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("LD_LIBRARY_PATH");
+    localProc->setProcessEnvironment(env);
+#endif
+
+    QObject::connect(localProc,
+                     &QProcess::errorOccurred,
+                     localProc,
+                     [localProc, emitResult](QProcess::ProcessError) {
+                         localProc->deleteLater();
+                         emitResult(false);
+                     });
+    QObject::connect(
+        localProc,
+        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+        localProc,
+        [imageRef, receiver, emitResult, localProc](int, QProcess::ExitStatus) {
+            QString localDigest;
+            if (localProc->exitStatus() == QProcess::NormalExit && localProc->exitCode() == 0) {
+                localDigest = digestFromManifestInspect(localProc->readAllStandardOutput());
+            }
+            localProc->deleteLater();
+            // Remote manifest inspect regardless; if docker missing it will fail.
+            auto *remoteProc = new QProcess(receiver);
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.remove("LD_LIBRARY_PATH");
+            remoteProc->setProcessEnvironment(env);
+#endif
+
+            QObject::connect(remoteProc,
+                             &QProcess::errorOccurred,
+                             remoteProc,
+                             [remoteProc, emitResult](QProcess::ProcessError) {
+                                 remoteProc->deleteLater();
+                                 emitResult(false);
+                             });
+            QObject::connect(remoteProc,
+                             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                             remoteProc,
+                             [emitResult, remoteProc, localDigest](int, QProcess::ExitStatus) {
+                                 QString remoteDigest;
+                                 if (remoteProc->exitStatus() == QProcess::NormalExit
+                                     && remoteProc->exitCode() == 0) {
+                                     remoteDigest = digestFromManifestInspect(
+                                         remoteProc->readAllStandardOutput());
+                                 }
+                                 remoteProc->deleteLater();
+                                 bool current = !remoteDigest.isEmpty() && !localDigest.isEmpty()
+                                                && localDigest == remoteDigest;
+                                 emitResult(current);
+                             });
+            LOG_DEBUG() << "docker manifest inspect" << imageRef;
+            remoteProc->start(Settings.dockerPath(), {"manifest", "inspect", imageRef});
+        });
+    LOG_DEBUG() << "docker image inspect" << imageRef;
+    localProc->start(Settings.dockerPath(), {"image", "inspect", imageRef});
+}
+
+bool Util::isChromiumAvailable()
+{
+    // Check if Chromium executable file exists and is executable
+    QFileInfo fileInfo(Settings.chromiumPath());
+    return fileInfo.exists() && fileInfo.isExecutable();
+}
+
+bool Util::startDetached(const QString &program, const QStringList &arguments)
+{
+    QProcess process;
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    // Remove parts of environment variables that our launch script has set
+    auto env = QProcessEnvironment::systemEnvironment();
+    // MLT::Controller::resetLocale() sets LC_ALL=C in the environment so that MLT's
+    // numeric parsing is not affected by the system locale. However, this also gets
+    // inherited by child processes we launch, which can break tools that expect a
+    // UTF-8 locale to correctly handle non-ASCII characters (e.g. xdg-open calling
+    // the Perl-based mimetype helper on file paths with non-ASCII characters).
+    // We cannot simply remove it and rely on LANG because LANG is not guaranteed to
+    // be set (or to be a UTF-8 locale) in the environment we inherited. "C.UTF-8" is
+    // a locale-independent UTF-8 locale available on all modern Linux distros.
+    if (!env.value("LANG").contains("UTF-8", Qt::CaseInsensitive)
+        && !env.value("LANG").contains("utf8", Qt::CaseInsensitive)) {
+        env.insert("LC_ALL", "C.UTF-8");
+    } else {
+        env.remove("LC_ALL");
+    }
+    // Get the parent of bin/shotcut
+    QString appDir = QFileInfo(QCoreApplication::applicationDirPath()).dir().absolutePath();
+
+    auto filterEnvVar = [&env, &appDir](const QString &varName) {
+        QString value = env.value(varName);
+        if (!value.isEmpty()) {
+            QStringList paths = value.split(':');
+            QStringList filtered;
+            for (QString &path : paths) {
+                if (!path.contains(appDir)) {
+                    filtered << path;
+                } else {
+                    LOG_DEBUG() << "removing" << path << "from env var" << varName;
+                }
+            }
+            env.insert(varName, filtered.join(':'));
+        }
+    };
+
+    filterEnvVar("FREI0R_PATH");
+    filterEnvVar("LADSPA_PATH");
+    filterEnvVar("LD_LIBRARY_PATH");
+    filterEnvVar("MANPATH");
+    filterEnvVar("PKG_CONFIG_PATH");
+    filterEnvVar("PYTHONHOME");
+
+    // These are relative paths and not cleanable with filterEnvVar()
+    env.remove("QML2_IMPORT_PATH");
+    env.remove("QT_PLUGIN_PATH");
+
+    process.setProcessEnvironment(env);
+#endif
+
+    // Use the instance-based overload (not the static QProcess::startDetached)
+    process.setProgram(program);
+    process.setArguments(arguments);
+    return process.startDetached();
+}
+
+bool Util::isHttpsOnHost(const QString &urlString, QStringView host)
+{
+    const QUrl url(urlString, QUrl::StrictMode);
+    if (!url.isValid() || url.scheme() != QLatin1String("https") || !url.userInfo().isEmpty()
+        || host.isEmpty()) {
+        return false;
+    }
+    const QString actual = url.host(QUrl::FullyDecoded).toLower();
+    const QString expected = host.toString().toLower();
+    return actual == expected || actual.endsWith(QLatin1Char('.') + expected);
+}
+
+bool Util::isAllowedApiBaseUrl(const QString &urlString)
+{
+    const QUrl url(urlString, QUrl::StrictMode);
+    if (!url.isValid() || !url.userInfo().isEmpty())
+        return false;
+    const QString host = url.host(QUrl::FullyDecoded).toLower();
+    if (url.scheme() == QLatin1String("https"))
+        return !host.isEmpty();
+    if (url.scheme() == QLatin1String("http"))
+        return host == QLatin1String("localhost") || host == QLatin1String("127.0.0.1")
+               || host == QLatin1String("::1");
+    return false;
+}
+
+bool Util::openUrl(const QUrl &url)
+{
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    // Prefer launching xdg-open ourselves via startDetached() so that we can strip
+    // LC_ALL=C from its environment (see startDetached()). QDesktopServices::openUrl()
+    // does not provide a way to control the child process environment.
+    auto success = startDetached("xdg-open", {url.toString()});
+    if (!success)
+        success = QDesktopServices::openUrl(url);
+#else
+    auto success = QDesktopServices::openUrl(url);
+#endif
+    return success;
+}
+
+bool Util::cpuHasAVX2()
+{
+    static const bool result = []() -> bool {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_AMD64))
+        return __builtin_cpu_supports("avx2");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+        int info[4];
+        __cpuid(info, 1);
+        // Check OSXSAVE and AVX bits in ECX
+        if (!((info[2] >> 27) & 1) || !((info[2] >> 28) & 1))
+            return false;
+        // Check OS saves/restores YMM registers (XCR0[2:1] == 0b11)
+        if ((_xgetbv(0) & 0x6) != 0x6)
+            return false;
+        // Check AVX2 via structured extended feature leaf 7, EBX bit 5
+        __cpuid(info, 0);
+        if (info[0] < 7)
+            return false;
+        __cpuidex(info, 7, 0);
+        return (info[1] >> 5) & 1;
+#else
+        return false;
+#endif
+    }();
+    return result;
+}
+
+int Util::msToPosition(int64_t ms)
+{
+    return ms * MLT.profile().frame_rate_num() / MLT.profile().frame_rate_den() / 1000;
+}
+
+bool Util::isPostUserFilter(Mlt::Filter *filter)
+{
+    return filter && filter->is_valid() && filter->get_int(kShotcutHiddenProperty)
+           && !qstrcmp(filter->get(kShotcutHiddenPositionProperty), kShotcutHiddenPositionPost);
+}
+
+bool Util::isPreUserFilter(Mlt::Filter *filter)
+{
+    return filter && filter->is_valid()
+           && (filter->get_int("_loader")
+               || (filter->get_int(kShotcutHiddenProperty) && !isPostUserFilter(filter)));
+}
+
+bool Util::isUserFilter(Mlt::Filter *filter)
+{
+    return filter && filter->is_valid() && !filter->get_int("_loader")
+           && !filter->get_int(kShotcutHiddenProperty);
+}
+
+bool Util::isUserLink(Mlt::Link *link)
+{
+    return link && link->is_valid() && !link->get_int("_loader")
+           && !link->get_int(kShotcutHiddenProperty);
 }

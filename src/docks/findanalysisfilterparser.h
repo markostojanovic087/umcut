@@ -52,7 +52,7 @@ public:
                     // vidstab requires a filename, which is only available when using a project folder.
                     QString filename = filter->get("filename");
                     if (filename.isEmpty() || filename.endsWith("vidstab.trf")) {
-                        filename = QmlApplication::getNextProjectFile("stab");
+                        filename = QmlApplication::getNextProjectFile("stab-");
                     }
                     if (!filename.isEmpty()) {
                         filter->set("filename", filename.toUtf8().constData());
@@ -60,9 +60,10 @@ public:
 
                         // Touch file to prevent overwriting the same file
                         QFile file(filename);
-                        file.open(QIODevice::WriteOnly);
-                        file.resize(0);
-                        file.close();
+                        if (file.open(QIODevice::WriteOnly)) {
+                            file.resize(0);
+                            file.close();
+                        }
                     }
                 } else {
                     m_filters << Mlt::Filter(*filter);

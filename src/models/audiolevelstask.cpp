@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2024 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -24,6 +24,7 @@
 #include "shotcut_mlt_properties.h"
 #include "util.h"
 
+#include <QByteArray>
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QImage>
@@ -32,19 +33,19 @@
 #include <QString>
 #include <QThreadPool>
 #include <QTime>
-#include <QVariantList>
 
 static QList<AudioLevelsTask *> tasksList;
 static QMutex tasksListMutex;
 
-static void deleteQVariantList(QVariantList *list)
+static void deleteQByteArray(QByteArray *data)
 {
-    delete list;
+    delete data;
 }
 
 AudioLevelsTask::AudioLevelsTask(Mlt::Producer &producer, QObject *object, const QModelIndex &index)
     : QRunnable()
     , m_object(object)
+    , m_qmlProducer(object)
     , m_isCanceled(false)
     , m_isForce(false)
 {
@@ -62,7 +63,8 @@ void AudioLevelsTask::start(Mlt::Producer &producer,
                             const QModelIndex &index,
                             bool force)
 {
-    if (Settings.timelineShowWaveforms() && producer.is_valid()) {
+    if (Settings.timelineShowWaveforms() && producer.is_valid()
+        && producer.get_length() < qRound(MLT.profile().fps() * 24 * 3600)) {
         QString serviceName = producer.get("mlt_service");
         if (serviceName == "pixbuf" || serviceName == "qimage" || serviceName == "webvfx"
             || serviceName == "color" || serviceName.startsWith("frei0r")
@@ -78,7 +80,11 @@ void AudioLevelsTask::start(Mlt::Producer &producer,
             if (*t == *task) {
                 // If so, then just add ourselves to be notified upon completion.
                 delete task;
-                task = 0;
+                task = nullptr;
+                if (index.isValid())
+                    t->m_object = object;
+                else
+                    t->m_qmlProducer = object;
                 t->m_producers << ProducerAndIndex(new Mlt::Producer(producer), index);
                 break;
             }
@@ -126,8 +132,14 @@ Mlt::Producer *AudioLevelsTask::tempProducer()
             service = "avformat";
         else if (service.startsWith("xml"))
             service = "xml-nogl";
-        m_tempProducer.reset(
-            new Mlt::Producer(m_profile, service.toUtf8().constData(), producer->get("resource")));
+        const char *rawResource = producer->get("resource");
+        const QString rawResourceString = QString::fromUtf8(rawResource ? rawResource : "");
+        const QString resource = (service == QLatin1String("avformat"))
+                                     ? Util::softwareDecodeResource(rawResourceString)
+                                     : rawResourceString;
+        m_tempProducer.reset(new Mlt::Producer(m_profile,
+                                               service.toUtf8().constData(),
+                                               resource.toUtf8().constData()));
         if (m_tempProducer->is_valid()) {
             Mlt::Filter channels(m_profile, "audiochannels");
             Mlt::Filter converter(m_profile, "audioconvert");
@@ -168,10 +180,26 @@ QString AudioLevelsTask::cacheKey()
     return key;
 }
 
+void AudioLevelsTask::notifyQObjects(const QPersistentModelIndex &index)
+{
+    if (index.isValid() && m_object) {
+        // LOG_DEBUG() << "calling audioLevelsReady" << m_object << index;
+        if (-1 != m_object->metaObject()->indexOfMethod("audioLevelsReady(QPersistentModelIndex)"))
+            QMetaObject::invokeMethod(m_object,
+                                      "audioLevelsReady",
+                                      Q_ARG(const QPersistentModelIndex &, index));
+    } else if (m_qmlProducer) {
+        // LOG_DEBUG() << "calling audioLevelsChanged" << m_qmlProducer;
+        if (-1 != m_qmlProducer->metaObject()->indexOfSignal("audioLevelsChanged()")) {
+            QMetaObject::invokeMethod(m_qmlProducer, "audioLevelsChanged");
+        }
+    }
+}
+
 void AudioLevelsTask::run()
 {
     // 2 channels interleaved of uchar values
-    QVariantList levels;
+    QByteArray levels;
     QImage image = DB.getThumbnail(cacheKey());
     if (image.isNull() || m_isForce) {
         const char *key[2] = {"meta.media.audio_level.0", "meta.media.audio_level.1"};
@@ -202,12 +230,14 @@ void AudioLevelsTask::run()
                 frame->get_audio(format, frequency, channels, samples);
                 // for each channel
                 for (int channel = 0; channel < channels; channel++)
-                    // Convert real to uint for caching as image.
+                    // Convert real to char for caching as image.
                     // Scale by 0.9 because values may exceed 1.0 to indicate clipping.
-                    levels << 256 * qMin(frame->get_double(key[channel]) * 0.9, 1.0);
+                    levels.append(static_cast<char>(
+                        qMin(qRound(256.0 * qMin(frame->get_double(key[channel]) * 0.9, 1.0)),
+                             255)));
             } else if (!levels.isEmpty()) {
                 for (int channel = 0; channel < channels; channel++)
-                    levels << levels.last();
+                    levels.append(levels.back());
             }
             delete frame;
 
@@ -215,19 +245,14 @@ void AudioLevelsTask::run()
             if (updateTime.elapsed() > 3 * 1000 && !m_isCanceled) {
                 updateTime.restart();
                 foreach (ProducerAndIndex p, m_producers) {
-                    QVariantList *levelsCopy = new QVariantList(levels);
+                    QByteArray *levelsCopy = new QByteArray(levels);
                     p.first->lock();
                     p.first->set(kAudioLevelsProperty,
                                  levelsCopy,
                                  0,
-                                 (mlt_destructor) deleteQVariantList);
+                                 (mlt_destructor) deleteQByteArray);
                     p.first->unlock();
-                    if (-1
-                        != m_object->metaObject()->indexOfMethod(
-                            "audioLevelsReady(QPersistentModelIndex)"))
-                        QMetaObject::invokeMethod(m_object,
-                                                  "audioLevelsReady",
-                                                  Q_ARG(const QPersistentModelIndex &, p.second));
+                    notifyQObjects(p.second);
                 }
             }
         }
@@ -239,15 +264,15 @@ void AudioLevelsTask::run()
             for (int i = 0; i < n; i++) {
                 QRgb p;
                 if ((4 * i + 3) < count) {
-                    p = qRgba(levels.at(4 * i).toInt(),
-                              levels.at(4 * i + 1).toInt(),
-                              levels.at(4 * i + 2).toInt(),
-                              levels.at(4 * i + 3).toInt());
+                    p = qRgba(static_cast<quint8>(levels.at(4 * i)),
+                              static_cast<quint8>(levels.at(4 * i + 1)),
+                              static_cast<quint8>(levels.at(4 * i + 2)),
+                              static_cast<quint8>(levels.at(4 * i + 3)));
                 } else {
-                    int last = levels.last().toInt();
-                    int r = (4 * i + 0) < count ? levels.at(4 * i + 0).toInt() : last;
-                    int g = (4 * i + 1) < count ? levels.at(4 * i + 1).toInt() : last;
-                    int b = (4 * i + 2) < count ? levels.at(4 * i + 2).toInt() : last;
+                    int last = static_cast<quint8>(levels.back());
+                    int r = (4 * i + 0) < count ? static_cast<quint8>(levels.at(4 * i + 0)) : last;
+                    int g = (4 * i + 1) < count ? static_cast<quint8>(levels.at(4 * i + 1)) : last;
+                    int b = (4 * i + 2) < count ? static_cast<quint8>(levels.at(4 * i + 2)) : last;
                     int a = last;
                     p = qRgba(r, g, b, a);
                 }
@@ -274,10 +299,10 @@ void AudioLevelsTask::run()
         int n = image.width() * image.height();
         for (int i = 0; n > 1 && i < n; i++) {
             QRgb p = image.pixel(i / 2, i % channels);
-            levels << qRed(p);
-            levels << qGreen(p);
-            levels << qBlue(p);
-            levels << qAlpha(p);
+            levels.append(static_cast<char>(qRed(p)));
+            levels.append(static_cast<char>(qGreen(p)));
+            levels.append(static_cast<char>(qBlue(p)));
+            levels.append(static_cast<char>(qAlpha(p)));
         }
     }
 
@@ -293,15 +318,11 @@ void AudioLevelsTask::run()
 
     if (levels.size() > 0 && !m_isCanceled) {
         foreach (ProducerAndIndex p, m_producers) {
-            QVariantList *levelsCopy = new QVariantList(levels);
+            QByteArray *levelsCopy = new QByteArray(levels);
             p.first->lock();
-            p.first->set(kAudioLevelsProperty, levelsCopy, 0, (mlt_destructor) deleteQVariantList);
+            p.first->set(kAudioLevelsProperty, levelsCopy, 0, (mlt_destructor) deleteQByteArray);
             p.first->unlock();
-            if (-1
-                != m_object->metaObject()->indexOfMethod("audioLevelsReady(QPersistentModelIndex)"))
-                QMetaObject::invokeMethod(m_object,
-                                          "audioLevelsReady",
-                                          Q_ARG(const QPersistentModelIndex &, p.second));
+            notifyQObjects(p.second);
         }
     }
 }

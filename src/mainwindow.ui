@@ -15,7 +15,7 @@
   </property>
   <property name="windowIcon">
    <iconset resource="../icons/resources.qrc">
-    <normaloff>:/icons/shotcut-logo-64.png</normaloff>:/icons/shotcut-logo-64.png</iconset>
+    <normaloff>:/icons/shotcut-logo-64.svg</normaloff>:/icons/shotcut-logo-64.svg</iconset>
   </property>
   <widget class="QWidget" name="centralWidget">
    <layout class="QHBoxLayout" name="horizontalLayout">
@@ -39,7 +39,7 @@
      <x>0</x>
      <y>0</y>
      <width>1270</width>
-     <height>25</height>
+     <height>29</height>
     </rect>
    </property>
    <widget class="QMenu" name="menuFile">
@@ -121,6 +121,14 @@
     <property name="title">
      <string>&amp;Player</string>
     </property>
+    <widget class="QMenu" name="menuExternal">
+     <property name="title">
+      <string>External Monitor</string>
+     </property>
+     <addaction name="actionExternalNone"/>
+    </widget>
+    <addaction name="menuExternal"/>
+    <addaction name="separator"/>
    </widget>
    <widget class="QMenu" name="menuHelp">
     <property name="title">
@@ -128,6 +136,7 @@
     </property>
     <addaction name="actionTopics"/>
     <addaction name="actionKeyboardShortcuts"/>
+    <addaction name="actionWhatsThis"/>
     <addaction name="actionUpgrade"/>
     <addaction name="actionFAQ"/>
     <addaction name="actionTutorials"/>
@@ -155,6 +164,15 @@
      </property>
      <addaction name="actionProfileAutomatic"/>
     </widget>
+    <widget class="QMenu" name="menuProcessingMode">
+     <property name="title">
+      <string>Processing Mode</string>
+     </property>
+     <addaction name="actionNative8bitCpu"/>
+     <addaction name="actionNative10bitCpu"/>
+     <addaction name="actionLinear10bitCpu"/>
+     <addaction name="actionLinear10bitGpuCpu"/>
+    </widget>
     <widget class="QMenu" name="menuLanguage">
      <property name="title">
       <string>Language</string>
@@ -176,7 +194,12 @@
      <addaction name="actionDrawingAutomatic"/>
      <addaction name="actionDrawingOpenGL"/>
      <addaction name="actionDrawingDirectX"/>
-     <addaction name="actionDrawingSoftware"/>
+     <addaction name="actionDrawingVulkan"/>
+    </widget>
+    <widget class="QMenu" name="menuGpuAdapter">
+     <property name="title">
+      <string>Graphics Adapter</string>
+     </property>
     </widget>
     <widget class="QMenu" name="menuJobPriority">
      <property name="title">
@@ -210,6 +233,9 @@
      <addaction name="actionPreview360"/>
      <addaction name="actionPreview540"/>
      <addaction name="actionPreview720"/>
+     <addaction name="actionPreview1080"/>
+     <addaction name="separator"/>
+     <addaction name="actionPreviewHardwareDecoder"/>
     </widget>
     <widget class="QMenu" name="menuTimeFormat">
      <property name="title">
@@ -247,7 +273,6 @@
        <string>Deinterlacer</string>
       </property>
       <addaction name="actionOneField"/>
-      <addaction name="actionLinearBlend"/>
       <addaction name="actionYadifTemporal"/>
       <addaction name="actionYadifSpatial"/>
       <addaction name="actionBwdif"/>
@@ -261,12 +286,6 @@
       <addaction name="actionBicubic"/>
       <addaction name="actionHyper"/>
      </widget>
-     <widget class="QMenu" name="menuExternal">
-      <property name="title">
-       <string>External Monitor</string>
-      </property>
-      <addaction name="actionExternalNone"/>
-     </widget>
      <addaction name="actionPauseAfterSeek"/>
      <addaction name="actionScrubAudio"/>
      <addaction name="actionJack"/>
@@ -274,7 +293,6 @@
      <addaction name="actionProgressive"/>
      <addaction name="menuDeinterlacer"/>
      <addaction name="menuInterpolation"/>
-     <addaction name="menuExternal"/>
      <addaction name="actionSync"/>
     </widget>
     <widget class="QMenu" name="menuBackup">
@@ -287,8 +305,8 @@
      <addaction name="actionBackupWeekly"/>
     </widget>
     <addaction name="actionProject"/>
-    <addaction name="actionGPU"/>
     <addaction name="menuProfile"/>
+    <addaction name="menuProcessingMode"/>
     <addaction name="menuAudioChannels"/>
     <addaction name="menuBackup"/>
     <addaction name="actionUser_Interface"/>
@@ -301,11 +319,14 @@
     <addaction name="menuLanguage"/>
     <addaction name="menuTheme"/>
     <addaction name="menuDrawingMethod"/>
+    <addaction name="menuGpuAdapter"/>
     <addaction name="menuJobPriority"/>
     <addaction name="menuData_Directory"/>
     <addaction name="actionAudioVideoDevice"/>
+    <addaction name="actionSettingsShortcuts"/>
     <addaction name="actionClearRecentOnExit"/>
     <addaction name="separator"/>
+    <addaction name="actionLeaveSafeMode"/>
     <addaction name="actionReset"/>
    </widget>
    <addaction name="menuFile"/>
@@ -343,10 +364,8 @@
    <addaction name="actionOpen"/>
    <addaction name="actionOpenOther2"/>
    <addaction name="actionSave"/>
-   <addaction name="separator"/>
-   <addaction name="actionUndo"/>
-   <addaction name="actionRedo"/>
-   <addaction name="separator"/>
+   <addaction name="undoStartSeparator"/>
+   <addaction name="undoEndSeparator"/>
    <addaction name="actionAudioMeter"/>
    <addaction name="actionProperties"/>
    <addaction name="actionRecent"/>
@@ -361,6 +380,7 @@
    <addaction name="actionEncode"/>
    <addaction name="actionJobs"/>
    <addaction name="actionSubtitles"/>
+   <addaction name="actionWhatsThis"/>
    <addaction name="dummyAction"/>
    <addaction name="actionLayoutLogging"/>
    <addaction name="actionLayoutEditing"/>
@@ -440,6 +460,9 @@
    <property name="toolTip">
     <string>Save project as a MLT XML file</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/file-save-and-save-as/12973/1</string>
+   </property>
    <property name="shortcut">
     <string notr="true">Ctrl+S</string>
    </property>
@@ -453,6 +476,9 @@
    </property>
    <property name="toolTip">
     <string>Save project to a different MLT XML file</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/file-save-and-save-as/12973/1</string>
    </property>
    <property name="shortcut">
     <string notr="true">Ctrl+Shift+S</string>
@@ -469,23 +495,8 @@
    <property name="toolTip">
     <string>Export</string>
    </property>
-  </action>
-  <action name="actionUndo">
-   <property name="icon">
-    <iconset theme="edit-undo" resource="../icons/resources.qrc">
-     <normaloff>:/icons/oxygen/32x32/actions/edit-undo.png</normaloff>:/icons/oxygen/32x32/actions/edit-undo.png</iconset>
-   </property>
-   <property name="text">
-    <string>&amp;Undo</string>
-   </property>
-  </action>
-  <action name="actionRedo">
-   <property name="icon">
-    <iconset theme="edit-redo" resource="../icons/resources.qrc">
-     <normaloff>:/icons/oxygen/32x32/actions/edit-redo.png</normaloff>:/icons/oxygen/32x32/actions/edit-redo.png</iconset>
-   </property>
-   <property name="text">
-    <string>&amp;Redo</string>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/export-basics/12953//1</string>
    </property>
   </action>
   <action name="actionForum">
@@ -521,6 +532,9 @@
    <property name="toolTip">
     <string>Audio Peak Meter</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/audio-peak-meter-scope/12918/1</string>
+   </property>
   </action>
   <action name="actionProperties">
    <property name="icon">
@@ -529,6 +543,9 @@
    </property>
    <property name="text">
     <string>Properties</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/user-guide-table-of-contents/43285#p-145073-properties-14</string>
    </property>
   </action>
   <action name="actionRecent">
@@ -539,6 +556,9 @@
    <property name="text">
     <string>Recent</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/recent-panel/12941/1</string>
+   </property>
   </action>
   <action name="actionPlaylist">
    <property name="icon">
@@ -548,6 +568,9 @@
    <property name="text">
     <string>Playlist</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/about-the-playlist/12951/1</string>
+   </property>
   </action>
   <action name="actionHistory">
    <property name="icon">
@@ -556,6 +579,9 @@
    </property>
    <property name="text">
     <string>History</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/history-panel/12944/1</string>
    </property>
   </action>
   <action name="actionRealtime">
@@ -580,18 +606,44 @@
     <string>Progressive</string>
    </property>
   </action>
-  <action name="actionGPU">
+  <action name="actionNative8bitCpu">
    <property name="checkable">
     <bool>true</bool>
    </property>
    <property name="text">
-    <string>GPU Effects (unstable)</string>
+    <string>Native 8-bit CPU (fast, flexible)</string>
    </property>
-   <property name="toolTip">
-    <string>Use GPU filters</string>
+  </action>
+  <action name="actionNative10bitCpu">
+   <property name="checkable">
+    <bool>true</bool>
    </property>
-   <property name="visible">
-    <bool>false</bool>
+   <property name="text">
+    <string>Native 10-bit CPU (slower, better)</string>
+   </property>
+  </action>
+  <action name="actionLinear10bitCpu">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Linear 10-bit CPU (slowest, best)</string>
+   </property>
+  </action>
+  <action name="actionLinear10bitGpuCpu">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Linear 10-bit GPU/CPU (Experimental)</string>
+   </property>
+  </action>
+  <action name="actionLinearVulkan">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Vulkan (New)</string>
    </property>
   </action>
   <action name="actionChannels1">
@@ -635,14 +687,6 @@
    </property>
    <property name="text">
     <string>One Field (fast)</string>
-   </property>
-  </action>
-  <action name="actionLinearBlend">
-   <property name="checkable">
-    <bool>true</bool>
-   </property>
-   <property name="text">
-    <string>Linear Blend (fast)</string>
    </property>
   </action>
   <action name="actionYadifTemporal">
@@ -745,6 +789,9 @@
    <property name="toolTip">
     <string>Filters</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/add-search-remove-and-reorder-filters/48127/1</string>
+   </property>
   </action>
   <action name="actionAddCustomProfile">
    <property name="text">
@@ -799,6 +846,9 @@
    <property name="text">
     <string>Timeline</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/about-the-timeline/12952/1</string>
+   </property>
   </action>
   <action name="actionRestoreLayout">
    <property name="text">
@@ -831,10 +881,10 @@
   </action>
   <action name="actionOpenXML">
    <property name="text">
-    <string>Open MLT XML As Clip...</string>
+    <string>Open MLT Project As Clip (Nested)...</string>
    </property>
    <property name="toolTip">
-    <string>Open a MLT XML project file as a virtual clip</string>
+    <string>Open a MLT XML project file as a nested project clip</string>
    </property>
   </action>
   <action name="actionScrubAudio">
@@ -870,14 +920,6 @@
    </property>
    <property name="text">
     <string notr="true">DirectX (ANGLE)</string>
-   </property>
-  </action>
-  <action name="actionDrawingSoftware">
-   <property name="checkable">
-    <bool>true</bool>
-   </property>
-   <property name="text">
-    <string extracomment="Do not translate &quot;Mesa&quot;">Software (Mesa)</string>
    </property>
   </action>
   <action name="actionJobPriorityLow">
@@ -963,13 +1005,13 @@
   </action>
   <action name="actionExportVideo">
    <property name="text">
-    <string>Video...</string>
+    <string>Video/Audio...</string>
    </property>
    <property name="iconText">
-    <string>Export Video</string>
+    <string>Export Video/Audio</string>
    </property>
    <property name="toolTip">
-    <string>Export Video</string>
+    <string>Export Video/Audio</string>
    </property>
    <property name="shortcut">
     <string notr="true">Ctrl+E</string>
@@ -999,6 +1041,9 @@
    <property name="toolTip">
     <string>Keyframes</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/about-keyframes/12957/1</string>
+   </property>
   </action>
   <action name="actionNew">
    <property name="text">
@@ -1009,6 +1054,28 @@
    </property>
    <property name="shortcut">
     <string>Ctrl+N</string>
+   </property>
+  </action>
+  <action name="actionScreenSnapshot">
+   <property name="text">
+    <string>Screen Snapshot</string>
+   </property>
+   <property name="toolTip">
+    <string>Capture a screenshot</string>
+   </property>
+   <property name="visible">
+    <bool>false</bool>
+   </property>
+  </action>
+  <action name="actionScreenRecording">
+   <property name="text">
+    <string>Screen Recording</string>
+   </property>
+   <property name="toolTip">
+    <string>Record the screen</string>
+   </property>
+   <property name="visible">
+    <bool>false</bool>
    </property>
   </action>
   <action name="actionKeyboardShortcuts">
@@ -1096,7 +1163,10 @@
      <normaloff>:/icons/oxygen/32x32/actions/document-new.png</normaloff>:/icons/oxygen/32x32/actions/document-new.png</iconset>
    </property>
    <property name="text">
-    <string>New Generator</string>
+    <string>Generate</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/user-guide-table-of-contents/43285#p-145073-properties-14</string>
    </property>
    <property name="iconVisibleInMenu">
     <bool>false</bool>
@@ -1134,6 +1204,9 @@
    <property name="text">
     <string>Jobs</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/jobs-panel/12945/1</string>
+   </property>
   </action>
   <action name="actionMarkers">
    <property name="icon">
@@ -1142,6 +1215,9 @@
    </property>
    <property name="text">
     <string>Markers</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/timeline-markers/30535/1</string>
    </property>
   </action>
   <action name="actionNotes">
@@ -1152,6 +1228,9 @@
    <property name="text">
     <string>Notes</string>
    </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/notes-panel/33110/1</string>
+   </property>
   </action>
   <action name="actionSubtitles">
    <property name="icon">
@@ -1160,6 +1239,9 @@
    </property>
    <property name="text">
     <string>Subtitles</string>
+   </property>
+   <property name="whatsThis">
+    <string notr="true">https://forum.shotcut.org/t/subtitles-panel/45312/1</string>
    </property>
   </action>
   <action name="actionPreview540">
@@ -1311,6 +1393,14 @@
     <string>Use Hardware Encoder</string>
    </property>
   </action>
+  <action name="actionPreviewHardwareDecoder">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Use Hardware Decoder</string>
+   </property>
+  </action>
   <action name="actionProxyConfigureHardware">
    <property name="text">
     <string>Configure Hardware Encoder...</string>
@@ -1342,6 +1432,16 @@
    </property>
    <property name="shortcut">
     <string>Alt+6</string>
+   </property>
+  </action>
+  <action name="undoStartSeparator">
+   <property name="separator">
+    <bool>true</bool>
+   </property>
+  </action>
+  <action name="undoEndSeparator">
+   <property name="separator">
+    <bool>true</bool>
    </property>
   </action>
   <action name="dummyAction">
@@ -1376,6 +1476,11 @@
   <action name="actionAudioVideoDevice">
    <property name="text">
     <string>Audio/Video Device...</string>
+   </property>
+  </action>
+  <action name="actionSettingsShortcuts">
+   <property name="text">
+    <string>Shortcuts...</string>
    </property>
   </action>
   <action name="actionReset">
@@ -1454,12 +1559,65 @@
     <string>Files</string>
    </property>
   </action>
+  <action name="actionWhatsThis">
+   <property name="icon">
+    <iconset theme="help-contextual" resource="../icons/resources.qrc">
+     <normaloff>:/icons/oxygen/32x32/actions/help-contextual.png</normaloff>:/icons/oxygen/32x32/actions/help-contextual.png</iconset>
+   </property>
+   <property name="text">
+    <string>What's This?</string>
+   </property>
+   <property name="toolTip">
+    <string>Get help about something by clicking it</string>
+   </property>
+   <property name="shortcut">
+    <string notr="true">Shift+F1</string>
+   </property>
+  </action>
+  <action name="actionDrawingVulkan">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string notr="true">Vulkan</string>
+   </property>
+   <property name="iconText">
+    <string notr="true">Vulkan</string>
+   </property>
+   <property name="toolTip">
+    <string notr="true">Vulkan</string>
+   </property>
+  </action>
+  <action name="actionLeaveSafeMode">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Allow External Plugins</string>
+   </property>
+  </action>
  </widget>
  <layoutdefault spacing="6" margin="11"/>
  <resources>
   <include location="../icons/resources.qrc"/>
  </resources>
  <connections>
+  <connection>
+   <sender>actionSettingsShortcuts</sender>
+   <signal>triggered()</signal>
+   <receiver>actionKeyboardShortcuts</receiver>
+   <slot>trigger()</slot>
+   <hints>
+    <hint type="sourcelabel">
+     <x>-1</x>
+     <y>-1</y>
+    </hint>
+    <hint type="destinationlabel">
+     <x>-1</x>
+     <y>-1</y>
+    </hint>
+   </hints>
+  </connection>
   <connection>
    <sender>actionExit</sender>
    <signal>triggered()</signal>

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025 Meltytech, LLC
+ * Copyright (c) 2020-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -122,35 +122,18 @@ Shotcut.VuiBase {
         document.reset();
     }
 
-    Flickable {
-        id: flickable
-
+    Item {
         anchors.fill: parent
-        flickableDirection: Flickable.VerticalFlick
-        interactive: false
         clip: true
-        contentWidth: video.rect.width * zoom
-        contentHeight: video.rect.height * zoom
-        contentX: video.offset.x
-        contentY: video.offset.y
 
         Item {
             id: videoItem
 
-            x: video.rect.x
-            y: video.rect.y
+            x: video.rect.x - video.offset.x
+            y: video.rect.y - video.offset.y
             width: video.rect.width
             height: video.rect.height
             scale: zoom
-
-            Rectangle {
-                id: background
-
-                x: rectangle.rectangle.x
-                y: rectangle.rectangle.y
-                width: rectangle.rectangle.width
-                height: scrollView.height * rectangle.heightScale
-            }
 
             ScrollView {
                 id: scrollView
@@ -166,6 +149,10 @@ Shotcut.VuiBase {
 
                 TextArea {
                     id: textArea
+
+                    background: Rectangle {
+                        id: background
+                    }
 
                     padding: 0
                     textFormat: Qt.RichText
@@ -190,6 +177,7 @@ Shotcut.VuiBase {
                     }
 
                     MouseArea {
+                        enabled: application.OS !== 'Windows'
                         acceptedButtons: Qt.RightButton
                         anchors.fill: parent
                         onClicked: contextMenu.popup()
@@ -336,7 +324,10 @@ Shotcut.VuiBase {
                             icon.source: 'qrc:///icons/oxygen/32x32/actions/font.png'
                             onTriggered: {
                                 fontDialog.selectedFont.family = document.fontFamily;
+                                fontDialog.selectedFont.styleName = document.fontStyleName;
                                 fontDialog.selectedFont.pointSize = document.fontSize;
+                                fontDialog.selectedFont.underline = document.underline;
+                                fontDialog.selectedFont.strikeout = document.strikeout;
                                 fontDialog.open();
                             }
                         }
@@ -586,7 +577,7 @@ Shotcut.VuiBase {
             textArea.selectAll();
         }
         onInsertTableTriggered: {
-            tableDialog.show();
+            tableDialog.open();
         }
     }
 
@@ -675,7 +666,10 @@ Shotcut.VuiBase {
         icon.source: 'qrc:///icons/oxygen/32x32/actions/font.png'
         onTriggered: {
             fontDialog.selectedFont.family = document.fontFamily;
-            fontDialog.seelctedFont.pointSize = document.fontSize;
+            fontDialog.selectedFont.styleName = document.fontStyleName;
+            fontDialog.selectedFont.pointSize = document.fontSize;
+            fontDialog.selectedFont.underline = document.underline;
+            fontDialog.selectedFont.strikeout = document.strikeout;
             fontDialog.open();
         }
     }
@@ -715,7 +709,10 @@ Shotcut.VuiBase {
 
         onAccepted: {
             document.fontFamily = selectedFont.family;
+            document.fontStyleName = selectedFont.styleName;
             document.fontSize = selectedFont.pointSize;
+            document.underline = selectedFont.underline;
+            document.strikeout = selectedFont.strikeout;
         }
     }
 
@@ -728,31 +725,21 @@ Shotcut.VuiBase {
         id: errorDialog
     }
 
-    SystemPalette {
-        id: dialogPalette
-
-        colorGroup: SystemPalette.Active
-    }
-
-    Window {
+    Dialog {
         id: tableDialog
 
         function accept() {
             document.insertTable(rowsSpinner.value, columnsSpinner.value, borderSpinner.value);
         }
 
-        flags: Qt.Dialog
-        color: dialogPalette.window
         title: qsTr('Insert Table')
-        modality: Qt.ApplicationModal
-        width: 320
-        height: 140
+        modal: true
+        standardButtons: Dialog.NoButton
+        padding: 8
+        anchors.centerIn: Overlay.overlay
 
         GridLayout {
-            rows: 4
             columns: 2
-            anchors.fill: parent
-            anchors.margins: 8
 
             Label {
                 text: qsTr('Rows')
@@ -820,10 +807,6 @@ Shotcut.VuiBase {
                     text: qsTr('Cancel')
                     onClicked: tableDialog.close()
                 }
-            }
-
-            Item {
-                Layout.fillHeight: true
             }
         }
     }

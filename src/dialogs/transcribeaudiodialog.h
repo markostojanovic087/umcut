@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -43,6 +43,7 @@ public:
     bool translate();
     int maxLineLength();
     bool includeNonspoken();
+    bool useGpu();
 
 protected:
     virtual void showEvent(QShowEvent *event) override;
@@ -52,7 +53,6 @@ private slots:
     void onModelRowClicked(const QModelIndex &index);
 
 private:
-    void refreshModels(bool report = true);
     void downloadModel(int index);
     void setCurrentModel(int index);
     void updateWhisperStatus();
@@ -63,6 +63,7 @@ private:
     QCheckBox *m_translate;
     QSpinBox *m_maxLength;
     QCheckBox *m_nonspoken;
+    QCheckBox *m_useGpu;
     QListWidget *m_trackList;
     QWidget *m_configWidget;
     QLineEdit *m_exeLabel;

@@ -4,13 +4,14 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("Brightness")
-    keywords: qsTr('lightness value', 'search keywords for the Brightness video filter') + ' brightness #gpu'
+    keywords: qsTr('lightness value', 'search keywords for the Brightness video filter') + ' brightness #gpu #10bit #color'
     objectName: "movitBrightness"
     mlt_service: "movit.opacity"
     needsGPU: true
     qml: "ui_movit.qml"
     icon: 'icon.webp'
     isFavorite: true
+    help: 'https://forum.shotcut.org/t/brightness/12832/1'
 
     keyframes {
         allowAnimateIn: true

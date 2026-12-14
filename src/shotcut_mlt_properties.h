@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2025 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,6 +32,7 @@
 #define kAudioTrackProperty "shotcut:audio"
 #define kCommentProperty "shotcut:comment"
 #define kShotcutFilterProperty "shotcut:filter"
+#define kShotcutAudioMixingAssistantProperty "shotcut:audioMixingAssistant"
 #define kShotcutPlaylistProperty "shotcut:playlist"
 #define kShotcutTransitionProperty "shotcut:transition"
 #define kShotcutProducerProperty "shotcut:producer"
@@ -40,12 +41,17 @@
 #define kTrackHeightProperty "shotcut:trackHeight"
 #define kTrackHeaderWidthProperty "shotcut:trackHeaderWidth"
 #define kTrackNameProperty "shotcut:name"
+#define kTrackAudioRoleProperty "shotcut:audioRole"
 #define kTrackLockProperty "shotcut:lock"
 #define kVideoTrackProperty "shotcut:video"
 #define kShotcutCaptionProperty "shotcut:caption"
 #define kShotcutDetailProperty "shotcut:detail"
 #define kShotcutHashProperty "shotcut:hash"
 #define kShotcutHiddenProperty "shotcut:hidden"
+#define kShotcutHiddenPositionProperty "shotcut:hiddenPosition"
+#define kShotcutHiddenPositionPost "post"
+#define kShotcutTrackVolumeProperty "shotcut:trackVolume"
+#define kShotcutTrackVolumeNameProperty "shotcut:trackVolumeName"
 #define kShotcutSkipConvertProperty "shotcut:skipConvert"
 #define kShotcutAnimInProperty "shotcut:animIn"
 #define kShotcutAnimOutProperty "shotcut:animOut"
@@ -69,6 +75,11 @@
 #define kShotcutProjectAudioChannels "shotcut:projectAudioChannels"
 #define kShotcutProjectFolder "shotcut:projectFolder"
 #define kShotcutProjectNote "shotcut:projectNote"
+#define kShotcutProjectProcessingMode "shotcut:processingMode"
+#define kShotcutProjectTargetLoudnessProperty "shotcut:targetLoudness"
+#define kShotcutColorTransfer "shotcut:colorTransfer"
+#define kShotcutDuckEnabledProperty "shotcut:duck_enabled"
+#define kShotcutDuckThresholdProperty "shotcut:duck_threshold"
 
 /* Ideally all shotcut properties should begin with "shotcut:", but these
  * do not and kept for legacy reasons? */
@@ -96,11 +107,19 @@
 #define kUuidProperty "_shotcut:uuid"
 #define kMultitrackItemProperty "_shotcut:multitrack-item"
 #define kExportFromProperty "_shotcut:exportFromDefault"
+
+/* Temporary, serializable copy of kUuidProperty. Only used by UndoHelper to round-trip
+ * _shotcut:uuid through a per-track XML snapshot (private properties are not serialized).
+ * Always set and cleared within the same operation; never intentionally persisted. */
+#define kUuidPropertyTemp "shotcut:temp_uuid"
 #define kTrackIndexProperty "_shotcut:trackIndex"
 #define kFilterIndexProperty "_shotcut:filterIndex"
 #define kNewFilterProperty "_shotcut:newFilter"
 #define kShotcutFiltersClipboard "shotcut:filtersClipboard"
 #define kIsProxyProperty "shotcut:proxy"
+#define kPrivateProducerProperty "_shotcut:producer"
+#define kNewFrameOutProperty "_shotcut:newFrameOut"
+#define kXmlClipCheckedMtimeProperty "_shotcut:xmlClipCheckedMtime"
 
 #define kDefaultMltProfile "atsc_1080p_25"
 

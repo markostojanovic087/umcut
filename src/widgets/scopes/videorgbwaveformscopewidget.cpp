@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2022 Meltytech, LLC
+ * Copyright (c) 2019-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -32,6 +32,7 @@ VideoRgbWaveformScopeWidget::VideoRgbWaveformScopeWidget()
 {
     LOG_DEBUG() << "begin";
     setMouseTracking(true);
+    setWhatsThis("https://forum.shotcut.org/t/video-rgb-waveform-scope/15652/1");
     LOG_DEBUG() << "end";
 }
 
@@ -47,7 +48,9 @@ void VideoRgbWaveformScopeWidget::refreshScope(const QSize &size, bool full)
     int width = m_frame.get_image_width();
     int height = m_frame.get_image_height();
 
-    if (m_frame.is_valid() && width && height) {
+    const uint8_t *src = (m_frame.is_valid() && width && height) ? m_frame.get_image(mlt_image_rgb)
+                                                                 : nullptr;
+    if (src) {
         if (m_renderImg.width() != width) {
             m_renderImg = QImage(width, 256, QImage::QImage::Format_RGBX8888);
         }
@@ -55,7 +58,6 @@ void VideoRgbWaveformScopeWidget::refreshScope(const QSize &size, bool full)
         QColor bgColor(0, 0, 0, 0xff);
         m_renderImg.fill(bgColor);
 
-        const uint8_t *src = m_frame.get_image(mlt_image_rgb);
         uint8_t *dst = m_renderImg.scanLine(0);
 
         for (int y = 0; y < height; y++) {

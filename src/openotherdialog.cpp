@@ -59,6 +59,15 @@ OpenOtherDialog::OpenOtherDialog(QWidget *parent)
     QTreeWidgetItem *item = new QTreeWidgetItem(group, QStringList(tr("Audio/Video Device")));
     item->setData(0, Qt::UserRole, ui->avfoundationTab->objectName());
 #endif
+#if defined(EXTERNAL_LAUNCHERS)
+    item = new QTreeWidgetItem(group, QStringList(tr("Screen Snapshot")));
+    item->setData(0, Qt::UserRole, "screenSnapshot");
+    if (QSysInfo::productType() == QStringLiteral("windows")
+        && QSysInfo::productVersion() != QStringLiteral("10")) {
+        item = new QTreeWidgetItem(group, QStringList(tr("Screen Recording")));
+        item->setData(0, Qt::UserRole, "screenRecording");
+    }
+#endif
 
     // populate the generators
     group = new QTreeWidgetItem(ui->treeWidget, QStringList(tr("Generator")));
@@ -71,7 +80,7 @@ OpenOtherDialog::OpenOtherDialog(QWidget *parent)
         }
     }
     if (mltProducers->get_data("glaxnimate")) {
-        QTreeWidgetItem *item = new QTreeWidgetItem(group, QStringList(tr("Animation")));
+        QTreeWidgetItem *item = new QTreeWidgetItem(group, QStringList(tr("Drawing/Animation")));
         item->setData(0, Qt::UserRole, ui->glaxnimateTab->objectName());
     }
     if (mltProducers->get_data("noise")) {
@@ -184,6 +193,18 @@ void OpenOtherDialog::on_treeWidget_currentItemChanged(QTreeWidgetItem *current,
 {
     if (current->data(0, Qt::UserRole).isValid()) {
         QString currentData(current->data(0, Qt::UserRole).toString());
+
+#if defined(Q_OS_MAC) || defined(Q_OS_WIN)
+        // Handle screen capture options
+        if (currentData == "screenSnapshot") {
+            done(42); // Custom result code for screen snapshot
+            return;
+        } else if (currentData == "screenRecording") {
+            done(43); // Custom result code for screen recording
+            return;
+        }
+#endif
+
         m_addTimelineButton->setVisible(true);
         for (int i = 0; i < ui->methodTabWidget->count(); i++) {
             QString tabName(ui->methodTabWidget->widget(i)->objectName());

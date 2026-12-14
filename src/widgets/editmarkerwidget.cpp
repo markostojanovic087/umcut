@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2024 Meltytech, LLC
+ * Copyright (c) 2021-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,12 +18,12 @@
 #include "editmarkerwidget.h"
 
 #include "mltcontroller.h"
+#include "qmltypes/colordialog.h"
 #include "qmltypes/qmlapplication.h"
 #include "settings.h"
 #include "util.h"
 #include "widgets/timespinbox.h"
 
-#include <QColorDialog>
 #include <QDebug>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -127,17 +127,14 @@ void EditMarkerWidget::setValues(
 void EditMarkerWidget::on_colorButton_clicked()
 {
     QColor color = QColor(m_colorLabel->text());
-    QColorDialog dialog(color);
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-    dialog.setOptions(QColorDialog::DontUseNativeDialog);
-#endif
-    dialog.setModal(QmlApplication::dialogModality());
-    if (dialog.exec() == QDialog::Accepted) {
-        auto newColor = dialog.currentColor();
+    auto newColor = ColorDialog::getColor(color, this, QString(), false);
+
+    if (newColor.isValid()) {
         m_colorLabel->setText(newColor.name(QColor::HexRgb));
         m_colorLabel->setStyleSheet(QStringLiteral("color: %1; background-color: %2")
                                         .arg(Util::textColor(newColor), newColor.name()));
     }
+
     emit valuesChanged();
 }
 
@@ -158,7 +155,7 @@ void EditMarkerWidget::on_endSpinner_valueChanged(int value)
 void EditMarkerWidget::updateDuration()
 {
     if (MLT.producer()) {
-        int duration = m_endSpinner->value() - m_startSpinner->value() + 1;
+        int duration = m_endSpinner->value() - m_startSpinner->value();
         m_durationLabel->setText(MLT.producer()->frames_to_time(duration, Settings.timeFormat()));
     } else {
         m_durationLabel->setText("--:--:--:--");

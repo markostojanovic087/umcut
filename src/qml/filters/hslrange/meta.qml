@@ -5,9 +5,10 @@ Metadata {
     type: Metadata.Filter
     name: qsTr("HSL Range")
     mlt_service: "hslrange"
-    keywords: qsTr('hue saturation lightness color primaries', 'search keywords for the HSL Range video filter') + ' hslrange #rgba'
+    keywords: qsTr('hue saturation lightness color primaries', 'search keywords for the HSL Range video filter') + ' hslrange #rgba #color #10bit'
     qml: "ui.qml"
     icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/hsl-range-video-filter/47070/1'
 
     keyframes {
         allowAnimateIn: true

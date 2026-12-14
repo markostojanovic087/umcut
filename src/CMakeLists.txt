@@ -1,6 +1,27 @@
+find_package(Qt6 REQUIRED COMPONENTS Core)
+
+option(SHOTCUT_ENABLE_LLAMA_SERVER "Enable the llama-server local model provider" OFF)
+
 add_executable(shotcut WIN32 MACOSX_BUNDLE
   abstractproducerwidget.cpp abstractproducerwidget.h
   actions.cpp actions.h
+  api/apicatalog.cpp api/apicatalog.h
+  api/apidocs.cpp api/apidocs.h
+  api/apifilters.cpp api/apifilters.h
+  api/apiinvoker.cpp api/apiinvoker.h
+  api/apijobs.cpp api/apijobs.h
+  api/apimarkers.cpp api/apimarkers.h
+  api/apisubtitles.cpp api/apisubtitles.h
+  api/apiobject.cpp api/apiobject.h
+  api/apiplayer.cpp api/apiplayer.h
+  api/apiplaylist.cpp api/apiplaylist.h
+  api/apiproject.cpp api/apiproject.h
+  api/apitimeline.cpp api/apitimeline.h
+  api/apiundo.cpp api/apiundo.h
+  api/apiutil.cpp api/apiutil.h
+  api/filteranimation.cpp api/filteranimation.h
+  api/shotcutapi.cpp api/shotcutapi.h
+  api/transaction.cpp api/transaction.h
   autosavefile.cpp autosavefile.h
   commands/filtercommands.cpp commands/filtercommands.h
   commands/markercommands.cpp commands/markercommands.h
@@ -8,6 +29,20 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   commands/subtitlecommands.cpp commands/subtitlecommands.h
   commands/timelinecommands.cpp commands/timelinecommands.h
   commands/undohelper.cpp commands/undohelper.h
+  controllers/addonmetadataparser.cpp controllers/addonmetadataparser.h
+  coproducer/chatprovider.h
+  coproducer/localllamaserverprovider.cpp coproducer/localllamaserverprovider.h
+  coproducer/openaicompatibleprovider.cpp coproducer/openaicompatibleprovider.h
+  mcp/forumsearch.cpp mcp/forumsearch.h
+  mcp/httpserver.cpp mcp/httpserver.h
+  mcp/mcpbridge.cpp mcp/mcpbridge.h
+  mcp/mcpclient.cpp mcp/mcpclient.h
+  mcp/mcpedittool.cpp mcp/mcpedittool.h
+  mcp/mcpserver.cpp mcp/mcpserver.h
+  mcp/shotcuttools.cpp mcp/shotcuttools.h
+  mcp/tooldefinition.h
+  mcp/toolregistry.cpp mcp/toolregistry.h
+  controllers/addonqmlgenerator.cpp controllers/addonqmlgenerator.h
   controllers/filtercontroller.cpp controllers/filtercontroller.h
   controllers/scopecontroller.cpp controllers/scopecontroller.h
   database.cpp database.h
@@ -16,12 +51,17 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   dialogs/addencodepresetdialog.ui
   dialogs/alignaudiodialog.cpp dialogs/alignaudiodialog.h
   dialogs/alignmentarray.cpp dialogs/alignmentarray.h
+  dialogs/audiomixingassistantdialog.cpp dialogs/audiomixingassistantdialog.h
+  dialogs/addonfiltersdialog.cpp dialogs/addonfiltersdialog.h
+  dialogs/addonmetadatahelpdialog.cpp dialogs/addonmetadatahelpdialog.h
   dialogs/bitratedialog.h dialogs/bitratedialog.cpp
+  dialogs/coproducersettingsdialog.cpp dialogs/coproducersettingsdialog.h
   dialogs/customprofiledialog.cpp dialogs/customprofiledialog.h
   dialogs/customprofiledialog.ui
   dialogs/durationdialog.cpp dialogs/durationdialog.h
   dialogs/durationdialog.ui
   dialogs/editmarkerdialog.cpp dialogs/editmarkerdialog.h
+  dialogs/edittransactiondialog.cpp dialogs/edittransactiondialog.h
   dialogs/filedatedialog.cpp dialogs/filedatedialog.h
   dialogs/filedownloaddialog.cpp dialogs/filedownloaddialog.h
   dialogs/listselectiondialog.cpp dialogs/listselectiondialog.h
@@ -31,6 +71,7 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   dialogs/resourcedialog.cpp dialogs/resourcedialog.h
   dialogs/saveimagedialog.cpp dialogs/saveimagedialog.h
   dialogs/slideshowgeneratordialog.cpp dialogs/slideshowgeneratordialog.h
+  dialogs/speechdialog.h dialogs/speechdialog.cpp
   dialogs/subtitletrackdialog.cpp dialogs/subtitletrackdialog.h
   dialogs/systemsyncdialog.cpp dialogs/systemsyncdialog.h
   dialogs/systemsyncdialog.ui
@@ -41,11 +82,14 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   dialogs/transcribeaudiodialog.cpp dialogs/transcribeaudiodialog.h
   dialogs/unlinkedfilesdialog.cpp dialogs/unlinkedfilesdialog.h
   dialogs/unlinkedfilesdialog.ui
+  docks/coproducerdock.cpp docks/coproducerdock.h
+  docks/elementsdock.cpp docks/elementsdock.h
   docks/encodedock.cpp docks/encodedock.h
   docks/encodedock.ui
   docks/filesdock.cpp docks/filesdock.h
   docks/filesdock.ui
   docks/filtersdock.cpp docks/filtersdock.h
+  docks/historyundoview.cpp docks/historyundoview.h
   docks/jobsdock.cpp docks/jobsdock.h
   docks/jobsdock.ui
   docks/keyframesdock.cpp docks/keyframesdock.h
@@ -58,16 +102,25 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   docks/scopedock.cpp docks/scopedock.h
   docks/subtitlesdock.cpp docks/subtitlesdock.h
   docks/timelinedock.cpp docks/timelinedock.h
+  exportpreset.cpp exportpreset.h
+  FlatpakWrapperGenerator.cpp FlatpakWrapperGenerator.h
+  gpuinfo.cpp gpuinfo.h
+  htmlgenerator.h htmlgenerator.cpp
   jobqueue.cpp jobqueue.h
   jobs/abstractjob.cpp jobs/abstractjob.h
   jobs/bitrateviewerjob.h jobs/bitrateviewerjob.cpp
+  jobs/dockerpulljob.h jobs/dockerpulljob.cpp
   jobs/encodejob.cpp jobs/encodejob.h
+  jobs/exportjobbuilder.cpp jobs/exportjobbuilder.h
   jobs/ffmpegjob.cpp jobs/ffmpegjob.h
   jobs/ffprobejob.cpp jobs/ffprobejob.h
   jobs/gopro2gpxjob.cpp jobs/gopro2gpxjob.h
+  jobs/htmlgeneratorjob.cpp jobs/htmlgeneratorjob.h
+  jobs/kokorodokijob.cpp jobs/kokorodokijob.h
   jobs/meltjob.cpp jobs/meltjob.h
   jobs/postjobaction.cpp jobs/postjobaction.h
   jobs/qimagejob.cpp jobs/qimagejob.h
+  jobs/screencapturejob.cpp jobs/screencapturejob.h
   jobs/videoqualityjob.cpp jobs/videoqualityjob.h
   jobs/whisperjob.cpp jobs/whisperjob.h
   main.cpp
@@ -76,13 +129,16 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   mltcontroller.cpp mltcontroller.h
   mltxmlchecker.cpp mltxmlchecker.h
   models/actionsmodel.cpp models/actionsmodel.h
+  models/addonservicemodel.cpp models/addonservicemodel.h
   models/alignclipsmodel.cpp models/alignclipsmodel.h
   models/attachedfiltersmodel.cpp models/attachedfiltersmodel.h
   models/audiolevelstask.cpp models/audiolevelstask.h
+  models/elementsmodel.cpp models/elementsmodel.h
   models/extensionmodel.cpp models/extensionmodel.h
   models/keyframesmodel.cpp models/keyframesmodel.h
   models/markersmodel.cpp models/markersmodel.h
   models/metadatamodel.cpp models/metadatamodel.h
+  models/mixtransitionorder.cpp models/mixtransitionorder.h
   models/motiontrackermodel.h models/motiontrackermodel.cpp
   models/multitrackmodel.cpp models/multitrackmodel.h
   models/playlistmodel.cpp models/playlistmodel.h
@@ -90,10 +146,12 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   models/subtitles.cpp models/subtitles.h
   models/subtitlesmodel.cpp models/subtitlesmodel.h
   models/subtitlesselectionmodel.cpp models/subtitlesselectionmodel.h
+  namedtemporaryfile.cpp namedtemporaryfile.h
   openotherdialog.cpp openotherdialog.h
   openotherdialog.ui
   player.cpp player.h
   proxymanager.cpp proxymanager.h
+  proxyencode.cpp proxyencode.h
   qmltypes/colordialog.h qmltypes/colordialog.cpp
   qmltypes/colorpickeritem.cpp qmltypes/colorpickeritem.h
   qmltypes/colorwheelitem.cpp qmltypes/colorwheelitem.h
@@ -121,6 +179,14 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   sharedframe.cpp sharedframe.h
   shotcut_mlt_properties.h
   transcoder.cpp transcoder.h
+  screencapture/rectangleselector.cpp
+  screencapture/rectangleselector.h
+  screencapture/screencapture.cpp
+  screencapture/screencapture.h
+  screencapture/toolbarwidget.cpp
+  screencapture/toolbarwidget.h
+  screencapture/windowpicker.cpp
+  screencapture/windowpicker.h
   spatialmedia/box.cpp spatialmedia/box.h
   spatialmedia/container.cpp spatialmedia/container.h
   spatialmedia/mpeg4_container.cpp spatialmedia/mpeg4_container.h
@@ -128,7 +194,12 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   spatialmedia/spatialmedia.cpp spatialmedia/spatialmedia.h
   transportcontrol.h
   util.cpp util.h
+  util_resource.cpp
+  vulkanpreview.cpp vulkanpreview.h vulkanpreview_p.h
+  vulkanpreviewrenderer.cpp vulkanpreviewrenderer.h
+  vulkanvideoitem.cpp vulkanvideoitem.h
   videowidget.cpp videowidget.h
+  hdrpreviewwindow.cpp hdrpreviewwindow.h
   widgets/alsawidget.cpp widgets/alsawidget.h
   widgets/alsawidget.ui
   widgets/audiometerwidget.cpp widgets/audiometerwidget.h
@@ -151,11 +222,15 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   widgets/directshowvideowidget.cpp widgets/directshowvideowidget.h
   widgets/directshowvideowidget.ui
   widgets/docktoolbar.cpp widgets/docktoolbar.h
+  widgets/doublesliderspinner.cpp widgets/doublesliderspinner.h
   widgets/editmarkerwidget.cpp widgets/editmarkerwidget.h
   widgets/exportpresetstreeview.cpp widgets/exportpresetstreeview.h
+  widgets/flowlayout.cpp widgets/flowlayout.h
   widgets/frameratewidget.cpp widgets/frameratewidget.h
   widgets/glaxnimateproducerwidget.cpp widgets/glaxnimateproducerwidget.h
   widgets/glaxnimateproducerwidget.ui
+  widgets/htmlgeneratorwidget.cpp widgets/htmlgeneratorwidget.h
+  widgets/htmlgeneratorwidget.ui
   widgets/imageproducerwidget.cpp widgets/imageproducerwidget.h
   widgets/imageproducerwidget.ui
   widgets/isingwidget.cpp widgets/isingwidget.h
@@ -249,12 +324,47 @@ add_custom_target(OTHER_FILES
   ../scripts/staple.sh
 )
 
+# Compile HDR gain shader (used by HdrPreview.qml ShaderEffect)
+find_program(QSB_EXECUTABLE qsb HINTS
+  "${Qt6_DIR}/../../../bin" "${Qt6Core_DIR}/../../../bin")
+if(QSB_EXECUTABLE)
+  set(HDR_GAIN_FRAG ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/hdr_gain.frag)
+  set(HDR_GAIN_QSB ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/hdr_gain.frag.qsb)
+  if(NOT EXISTS ${HDR_GAIN_QSB})
+    add_custom_command(
+      OUTPUT ${HDR_GAIN_QSB}
+      COMMAND ${QSB_EXECUTABLE} --glsl "100 es,120,150" --hlsl 50 --msl 12 -o ${HDR_GAIN_QSB} ${HDR_GAIN_FRAG}
+      DEPENDS ${HDR_GAIN_FRAG}
+      COMMENT "Compiling HDR gain shader"
+    )
+  endif()
+  set(VULKAN_PREVIEW_VERT ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.vert)
+  set(VULKAN_PREVIEW_VERT_QSB ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.vert.qsb)
+  set(VULKAN_PREVIEW_FRAG ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.frag)
+  set(VULKAN_PREVIEW_FRAG_QSB ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.frag.qsb)
+  add_custom_command(
+    OUTPUT ${VULKAN_PREVIEW_VERT_QSB}
+    COMMAND ${QSB_EXECUTABLE} --glsl "100 es,120,150" --hlsl 50 --msl 12 -o ${VULKAN_PREVIEW_VERT_QSB} ${VULKAN_PREVIEW_VERT}
+    DEPENDS ${VULKAN_PREVIEW_VERT}
+    COMMENT "Compiling Vulkan preview vertex shader"
+  )
+  add_custom_command(
+    OUTPUT ${VULKAN_PREVIEW_FRAG_QSB}
+    COMMAND ${QSB_EXECUTABLE} --glsl "100 es,120,150" --hlsl 50 --msl 12 -o ${VULKAN_PREVIEW_FRAG_QSB} ${VULKAN_PREVIEW_FRAG}
+    DEPENDS ${VULKAN_PREVIEW_FRAG}
+    COMMENT "Compiling Vulkan preview fragment shader"
+  )
+  add_custom_target(hdr_shaders ALL DEPENDS ${HDR_GAIN_QSB} ${VULKAN_PREVIEW_VERT_QSB} ${VULKAN_PREVIEW_FRAG_QSB})
+  add_dependencies(shotcut hdr_shaders)
+endif()
+
 target_link_libraries(shotcut
   PRIVATE
   CuteLogger
   PkgConfig::mlt++
   PkgConfig::FFTW
   Qt6::Charts
+  Qt6::GuiPrivate
   Qt6::Multimedia
   Qt6::Network
   Qt6::OpenGL
@@ -262,11 +372,18 @@ target_link_libraries(shotcut
   Qt6::QuickControls2
   Qt6::QuickWidgets
   Qt6::Sql
+  Qt6::WebSockets
   Qt6::Widgets
   Qt6::Xml
 )
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_libraries(shotcut PRIVATE Qt6::DBus)
+
+if(SHOTCUT_ENABLE_LLAMA_SERVER)
+  target_compile_definitions(shotcut PRIVATE SHOTCUT_HAS_LLAMA_SERVER)
+endif()
+
+if(UNIX AND NOT APPLE)
+  target_link_libraries(shotcut PRIVATE Qt6::DBus X11::X11)
+  target_sources(shotcut PRIVATE linuxtools.cpp linuxtools.h)
 endif()
 
 file(GLOB_RECURSE QML_SRC "qml/*")
@@ -275,6 +392,20 @@ target_sources(shotcut PRIVATE ${QML_SRC})
 target_include_directories(shotcut PRIVATE ${CMAKE_SOURCE_DIR}/CuteLogger/include)
 target_compile_definitions(shotcut PRIVATE SHOTCUT_VERSION="${SHOTCUT_VERSION}")
 
+# Add compile definitions when certain custom cache variables are ON
+if(EXTERNAL_LAUNCHERS)
+  target_compile_definitions(shotcut PRIVATE EXTERNAL_LAUNCHERS)
+endif()
+if(USE_VULKAN_DECODE)
+  target_compile_definitions(shotcut PRIVATE USE_VULKAN_DECODE)
+endif()
+if(SHOTCUT_MLT_VULKAN_EXPORT)
+  target_compile_definitions(shotcut PRIVATE SHOTCUT_MLT_VULKAN_EXPORT)
+endif()
+if(BUILD_MINIMAL_MEDIA_BACKEND)
+  target_compile_definitions(shotcut PRIVATE BUILD_MINIMAL_MEDIA_BACKEND)
+endif()
+
 if(WIN32)
   # Windows resource
   string(REPLACE . , PRODUCT_VERSION ${PROJECT_VERSION})
@@ -282,13 +413,10 @@ if(WIN32)
   target_sources(shotcut PRIVATE ${CMAKE_SOURCE_DIR}/packaging/windows/shotcut.rc)
 
   # Windows integration features
-  # These are not yet available in Qt 6. They plan to make a cross-platform API planned but not yet implemented.
-#  find_package(Qt 6.2 REQUIRED COMPONENTS WinExtras)
-#  target_sources(shotcut PRIVATE windowstools.cpp windowstools.h)
-#  target_link_libraries(shotcut PRIVATE Qt6::WinExtras)
+  target_sources(shotcut PRIVATE windowstools.cpp windowstools.h)
   target_sources(shotcut PRIVATE widgets/d3dvideowidget.h widgets/d3dvideowidget.cpp)
   target_sources(shotcut PRIVATE widgets/openglvideowidget.h widgets/openglvideowidget.cpp)
-  target_link_libraries(shotcut PRIVATE d3d11 d3dcompiler)
+  target_link_libraries(shotcut PRIVATE d3d11 d3dcompiler dxgi dxguid ole32)
 
   # Runtime exception handler for debug only
   if(CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64")
@@ -304,22 +432,33 @@ if(WIN32)
     install(TARGETS shotcut RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/src/resources DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/elements DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
 else()
-    target_sources(shotcut PRIVATE widgets/openglvideowidget.h widgets/openglvideowidget.cpp)
+  target_sources(shotcut PRIVATE widgets/openglvideowidget.h widgets/openglvideowidget.cpp)
 endif()
 
 if(APPLE)
   target_sources(shotcut PRIVATE macos.mm macos.h
     widgets/metalvideowidget.h widgets/metalvideowidget.mm)
-  string(SUBSTRING ${SHOTCUT_VERSION} 0, 5, SHORT_VERSION)
   set_target_properties(shotcut PROPERTIES
     OUTPUT_NAME "Shotcut"
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in)
   find_library(FOUNDATION Foundation)
   find_library(COCOA Cocoa)
   target_link_libraries(shotcut PRIVATE ${FOUNDATION} ${COCOA})
+  if(SHOTCUT_MLT_VULKAN_METAL)
+    target_compile_definitions(shotcut PRIVATE SHOTCUT_METAL_VULKAN_PREVIEW)
+    target_sources(shotcut PRIVATE
+      metalpreview.mm metalpreview.h
+      metalpreviewrenderer.mm metalpreviewrenderer.h)
+    target_link_libraries(shotcut PRIVATE
+      "-framework CoreVideo" "-framework Metal" "-framework CoreFoundation")
+  endif()
   set(APP_ICON ${CMAKE_SOURCE_DIR}/packaging/macos/shotcut.icns)
   target_sources(shotcut PRIVATE ${APP_ICON})
   set_source_files_properties(${APP_ICON} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
@@ -330,21 +469,32 @@ if(APPLE)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/Shotcut.app/Contents/Resources/shotcut)
     file(CREATE_LINK ${CMAKE_SOURCE_DIR}/src/qml ${CMAKE_CURRENT_BINARY_DIR}/Shotcut.app/Contents/Resources/shotcut/qml SYMBOLIC)
     file(CREATE_LINK ${CMAKE_SOURCE_DIR}/filter-sets ${CMAKE_CURRENT_BINARY_DIR}/Shotcut.app/Contents/Resources/shotcut/filter-sets SYMBOLIC)
+    file(CREATE_LINK ${CMAKE_SOURCE_DIR}/voices ${CMAKE_CURRENT_BINARY_DIR}/Shotcut.app/Contents/Resources/shotcut/voices SYMBOLIC)
+    file(CREATE_LINK ${CMAKE_SOURCE_DIR}/elements ${CMAKE_CURRENT_BINARY_DIR}/Shotcut.app/Contents/Resources/shotcut/elements SYMBOLIC)
   endif()
 
   install(TARGETS shotcut BUNDLE DESTINATION ${CMAKE_INSTALL_PREFIX})
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/elements DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
 endif()
 
 if(UNIX AND NOT APPLE)
   file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/share/shotcut)
   file(CREATE_LINK ${CMAKE_SOURCE_DIR}/src/qml ${CMAKE_BINARY_DIR}/share/shotcut/qml SYMBOLIC)
   file(CREATE_LINK ${CMAKE_SOURCE_DIR}/filter-sets ${CMAKE_BINARY_DIR}/share/shotcut/filter-sets SYMBOLIC)
+  file(CREATE_LINK ${CMAKE_SOURCE_DIR}/voices ${CMAKE_BINARY_DIR}/share/shotcut/voices SYMBOLIC)
+  file(CREATE_LINK ${CMAKE_SOURCE_DIR}/elements ${CMAKE_BINARY_DIR}/share/shotcut/elements SYMBOLIC)
+  file(CREATE_LINK ${CMAKE_SOURCE_DIR}/src/qml/scripts ${CMAKE_BINARY_DIR}/share/shotcut/scripts SYMBOLIC)
   include(GNUInstallDirs)
   install(TARGETS shotcut RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
+  install(DIRECTORY ${CMAKE_SOURCE_DIR}/elements DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
 
   string(REPLACE . - SHOTCUT_DATE  ${SHOTCUT_VERSION})
   string(PREPEND SHOTCUT_DATE "20")

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025 Meltytech, LLC
+ * Copyright (c) 2021-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,6 +22,12 @@
 #include "mainwindow.h"
 #include "mltcontroller.h"
 #include "qmltypes/qmlapplication.h"
+#include "shotcut_mlt_properties.h"
+#include "util.h"
+
+#include <MltFilter.h>
+#include <MltLink.h>
+#include <QScopedPointer>
 
 class FindProducerParser : public Mlt::Parser
 {
@@ -89,9 +95,18 @@ static Mlt::Producer findProducer(const QUuid &uuid)
     return Mlt::Producer();
 }
 
+static bool requireProducer(Mlt::Producer &producer, const QString &what)
+{
+    if (producer.is_valid())
+        return true;
+    LOG_ERROR() << "Producer not found for" << what;
+    return false;
+}
+
 namespace Filter {
 
 AddCommand::AddCommand(AttachedFiltersModel &model,
+                       Mlt::Producer &producer,
                        const QString &name,
                        Mlt::Service &service,
                        int row,
@@ -99,7 +114,7 @@ AddCommand::AddCommand(AttachedFiltersModel &model,
                        QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_model(model)
-    , m_producer(*model.producer())
+    , m_producer(producer)
     , m_producerUuid(MLT.ensureHasUuid(m_producer))
     , m_type(type)
 {
@@ -109,7 +124,11 @@ AddCommand::AddCommand(AttachedFiltersModel &model,
         setText(QObject::tr("Add %1 filter set").arg(name));
     }
     m_rows.push_back(row);
-    m_services.push_back(service);
+    m_serviceNames.push_back(QString::fromUtf8(service.get("mlt_service")));
+    Mlt::Properties properties;
+    properties.inherit(service);
+    m_serviceProperties.push_back(properties);
+    m_serviceTypes.push_back(service.type());
 }
 
 void AddCommand::redo()
@@ -119,10 +138,21 @@ void AddCommand::redo()
     if (!producer.is_valid()) {
         producer = findProducer(m_producerUuid);
     }
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     int adjustFrom = producer.filter_count();
     for (int i = 0; i < m_rows.size(); i++) {
-        m_model.doAddService(producer, m_services[i], m_rows[i]);
+        if (m_serviceTypes[i] == mlt_service_filter_type) {
+            Mlt::Filter filter(MLT.profile(), m_serviceNames[i].toUtf8().constData());
+            filter.inherit(m_serviceProperties[i]);
+            m_model.doAddService(producer, filter, m_rows[i]);
+        } else if (m_serviceTypes[i] == mlt_service_link_type) {
+            Mlt::Link link(m_serviceNames[i].toUtf8().constData());
+            link.inherit(m_serviceProperties[i]);
+            m_model.doAddService(producer, link, m_rows[i]);
+        } else {
+            LOG_ERROR() << "Unsupported service type" << m_serviceTypes[i];
+        }
     }
     if (AddSetLast == m_type)
         MLT.adjustFilters(producer, adjustFrom);
@@ -134,7 +164,8 @@ void AddCommand::undo()
 {
     LOG_DEBUG() << text() << m_rows[0];
     Mlt::Producer producer(findProducer(m_producerUuid));
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     // Remove the services in reverse order
     for (int i = m_rows.size() - 1; i >= 0; i--) {
         m_model.doRemoveService(producer, m_rows[i]);
@@ -154,11 +185,14 @@ bool AddCommand::mergeWith(const QUndoCommand *other)
     }
     m_type = that->m_type;
     m_rows.push_back(that->m_rows.front());
-    m_services.push_back(that->m_services.front());
+    m_serviceNames.push_back(that->m_serviceNames.front());
+    m_serviceProperties.push_back(that->m_serviceProperties.front());
+    m_serviceTypes.push_back(that->m_serviceTypes.front());
     return true;
 }
 
 RemoveCommand::RemoveCommand(AttachedFiltersModel &model,
+                             Mlt::Producer &producer,
                              const QString &name,
                              Mlt::Service &service,
                              int row,
@@ -166,7 +200,7 @@ RemoveCommand::RemoveCommand(AttachedFiltersModel &model,
     : QUndoCommand(parent)
     , m_model(model)
     , m_row(row)
-    , m_producer(*model.producer())
+    , m_producer(producer)
     , m_producerUuid(MLT.ensureHasUuid(m_producer))
     , m_service(service)
 {
@@ -180,7 +214,8 @@ void RemoveCommand::redo()
     if (!producer.is_valid()) {
         producer = findProducer(m_producerUuid);
     }
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     m_model.doRemoveService(producer, m_row);
     // Only hold the producer reference for the first redo and lookup by UUID thereafter.
     m_producer = Mlt::Producer();
@@ -191,17 +226,22 @@ void RemoveCommand::undo()
     Q_ASSERT(m_service.is_valid());
     LOG_DEBUG() << text() << m_row;
     Mlt::Producer producer(findProducer(m_producerUuid));
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     m_model.doAddService(producer, m_service, m_row);
 }
 
-MoveCommand::MoveCommand(
-    AttachedFiltersModel &model, const QString &name, int fromRow, int toRow, QUndoCommand *parent)
+MoveCommand::MoveCommand(AttachedFiltersModel &model,
+                         Mlt::Producer &producer,
+                         const QString &name,
+                         int fromRow,
+                         int toRow,
+                         QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_model(model)
     , m_fromRow(fromRow)
     , m_toRow(toRow)
-    , m_producer(*model.producer())
+    , m_producer(producer)
     , m_producerUuid(MLT.ensureHasUuid(m_producer))
 {
     setText(QObject::tr("Move %1 filter").arg(name));
@@ -214,10 +254,9 @@ void MoveCommand::redo()
     if (!producer.is_valid()) {
         producer = findProducer(m_producerUuid);
     }
-    Q_ASSERT(producer.is_valid());
-    if (producer.is_valid()) {
-        m_model.doMoveService(producer, m_fromRow, m_toRow);
-    }
+    if (!requireProducer(producer, text()))
+        return;
+    m_model.doMoveService(producer, m_fromRow, m_toRow);
     if (m_producer.is_valid()) {
         // Only hold the producer reference for the first redo and lookup by UUID thereafter.
         m_producer = Mlt::Producer();
@@ -228,18 +267,21 @@ void MoveCommand::undo()
 {
     LOG_DEBUG() << text() << "from" << m_toRow << "to" << m_fromRow;
     Mlt::Producer producer(findProducer(m_producerUuid));
-    Q_ASSERT(producer.is_valid());
-    if (producer.is_valid()) {
-        m_model.doMoveService(producer, m_toRow, m_fromRow);
-    }
+    if (!requireProducer(producer, text()))
+        return;
+    m_model.doMoveService(producer, m_toRow, m_fromRow);
 }
 
-DisableCommand::DisableCommand(
-    AttachedFiltersModel &model, const QString &name, int row, bool disabled, QUndoCommand *parent)
+DisableCommand::DisableCommand(AttachedFiltersModel &model,
+                               Mlt::Producer &producer,
+                               const QString &name,
+                               int row,
+                               bool disabled,
+                               QUndoCommand *parent)
     : QUndoCommand(parent)
     , m_model(model)
     , m_row(row)
-    , m_producer(*model.producer())
+    , m_producer(producer)
     , m_producerUuid(MLT.ensureHasUuid(m_producer))
     , m_disabled(disabled)
 {
@@ -257,10 +299,9 @@ void DisableCommand::redo()
     if (!producer.is_valid()) {
         producer = findProducer(m_producerUuid);
     }
-    Q_ASSERT(producer.is_valid());
-    if (producer.is_valid()) {
-        m_model.doSetDisabled(producer, m_row, m_disabled);
-    }
+    if (!requireProducer(producer, text()))
+        return;
+    m_model.doSetDisabled(producer, m_row, m_disabled);
     if (m_producer.is_valid()) {
         // Only hold the producer reference for the first redo and lookup by UUID thereafter.
         m_producer = Mlt::Producer();
@@ -271,10 +312,9 @@ void DisableCommand::undo()
 {
     LOG_DEBUG() << text() << m_row;
     Mlt::Producer producer(findProducer(m_producerUuid));
-    Q_ASSERT(producer.is_valid());
-    if (producer.is_valid()) {
-        m_model.doSetDisabled(producer, m_row, !m_disabled);
-    }
+    if (!requireProducer(producer, text()))
+        return;
+    m_model.doSetDisabled(producer, m_row, !m_disabled);
 }
 
 bool DisableCommand::mergeWith(const QUndoCommand *other)
@@ -294,6 +334,62 @@ bool DisableCommand::mergeWith(const QUndoCommand *other)
     */
 }
 
+SetParametersCommand::SetParametersCommand(AttachedFiltersModel &model,
+                                           Mlt::Producer &producer,
+                                           const QString &name,
+                                           int row,
+                                           Mlt::Properties &values,
+                                           QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_model(model)
+    , m_producerUuid(MLT.ensureHasUuid(producer))
+    , m_row(row)
+{
+    setText(QObject::tr("Change %1 filter").arg(name));
+    auto service = model.doGetService(producer, row);
+    for (int i = 0; i < values.count(); ++i)
+        m_oldParameters.pass_property(service, values.get_name(i));
+    m_newParameters.inherit(values);
+}
+
+void SetParametersCommand::apply(Mlt::Properties &values)
+{
+    Mlt::Producer producer = findProducer(m_producerUuid);
+    if (!requireProducer(producer, text()))
+        return;
+    auto service = m_model.doGetService(producer, m_row);
+    if (!service.is_valid()) {
+        LOG_ERROR() << "Filter not found" << m_row << text();
+        return;
+    }
+    QStringList properties;
+    for (int i = 0; i < m_newParameters.count(); ++i) {
+        const char *name = m_newParameters.get_name(i);
+        const bool isAnimationMode = !qstrcmp(name, kShotcutAnimInProperty)
+                                     || !qstrcmp(name, kShotcutAnimOutProperty);
+        const int oldDuration = isAnimationMode ? service.time_to_frames(service.get(name)) : 0;
+        service.clear(name);
+        if (values.property_exists(name))
+            service.pass_property(values, name);
+        if (!isAnimationMode || oldDuration != service.time_to_frames(service.get(name)))
+            properties.append(QString::fromUtf8(name));
+    }
+    emit m_model.changed();
+    MAIN.filterController()->onFilterEdited(service, properties);
+}
+
+void SetParametersCommand::redo()
+{
+    LOG_DEBUG() << text() << m_row;
+    apply(m_newParameters);
+}
+
+void SetParametersCommand::undo()
+{
+    LOG_DEBUG() << text() << m_row;
+    apply(m_oldParameters);
+}
+
 PasteCommand::PasteCommand(AttachedFiltersModel &model,
                            const QString &filterProducerXml,
                            QUndoCommand *parent)
@@ -310,7 +406,8 @@ void PasteCommand::redo()
 {
     LOG_DEBUG() << text();
     Mlt::Producer producer = findProducer(m_producerUuid);
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     Mlt::Profile profile(kDefaultMltProfile);
     Mlt::Producer filtersProducer(profile, "xml-string", m_xml.toUtf8().constData());
     if (filtersProducer.is_valid() && filtersProducer.filter_count() > 0) {
@@ -323,12 +420,12 @@ void PasteCommand::undo()
 {
     LOG_DEBUG() << text();
     Mlt::Producer producer = findProducer(m_producerUuid);
-    Q_ASSERT(producer.is_valid());
+    if (!requireProducer(producer, text()))
+        return;
     // Remove all filters
     for (int i = 0; i < producer.filter_count(); i++) {
         Mlt::Filter *filter = producer.filter(i);
-        if (filter && filter->is_valid() && !filter->get_int("_loader")
-            && !filter->get_int(kShotcutHiddenProperty)) {
+        if (Util::isUserFilter(filter) && !filter->get(kShotcutTrackVolumeProperty)) {
             producer.detach(*filter);
             i--;
         }
@@ -337,6 +434,13 @@ void PasteCommand::undo()
     // Restore the "before" filters
     Mlt::Profile profile(kDefaultMltProfile);
     Mlt::Producer filtersProducer(profile, "xml-string", m_beforeXml.toUtf8().constData());
+    for (int i = 0; i < filtersProducer.filter_count(); i++) {
+        QScopedPointer<Mlt::Filter> filter(filtersProducer.filter(i));
+        if (filter && filter->get(kShotcutTrackVolumeProperty)) {
+            filtersProducer.detach(*filter);
+            i--;
+        }
+    }
     if (filtersProducer.is_valid() && filtersProducer.filter_count() > 0) {
         MLT.pasteFilters(&producer, &filtersProducer);
     }
@@ -378,8 +482,9 @@ void UndoParameterCommand::redo()
         m_firstRedo = false;
     } else {
         Mlt::Producer producer = findProducer(m_producerUuid);
-        Q_ASSERT(producer.is_valid());
-        if (producer.is_valid() && m_filterController) {
+        if (!requireProducer(producer, text()))
+            return;
+        if (m_filterController) {
             Mlt::Service service = m_filterController->attachedModel()->doGetService(producer,
                                                                                      m_row);
             service.inherit(m_after);
@@ -392,8 +497,9 @@ void UndoParameterCommand::undo()
 {
     LOG_DEBUG() << text();
     Mlt::Producer producer = findProducer(m_producerUuid);
-    Q_ASSERT(producer.is_valid());
-    if (producer.is_valid() && m_filterController) {
+    if (!requireProducer(producer, text()))
+        return;
+    if (m_filterController) {
         Mlt::Service service = m_filterController->attachedModel()->doGetService(producer, m_row);
         service.inherit(m_before);
         m_filterController->onUndoOrRedo(service);

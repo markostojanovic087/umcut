@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2018-2024 Meltytech, LLC
+ * Copyright (c) 2018-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -28,11 +28,75 @@
 
 static const quintptr NO_PARENT_ID = quintptr(-1);
 
+static void notifyPropertyChanged(Mlt::Properties &properties, const QString &name)
+{
+    const QByteArray propertyName = name.toUtf8();
+    mlt_events_fire(properties.get_properties(),
+                    "property-changed",
+                    mlt_event_data_from_string(propertyName.constData()));
+}
+
+/*!
+    \qmltype KeyframesModel
+    \inqmlmodule org.shotcut.qml
+    \brief A two-level item model describing a filter's keyframeable parameters and their keyframes.
+
+    The read-only \c supportsLoop property indicates whether the build supports keyframe looping
+    (MLT 7.43.0 or newer).
+
+    \c KeyframesModel is available as the \c parameters context property in the Keyframes panel.
+    The top level contains one row per keyframeable parameter; each parameter row contains
+    one child row per keyframe.
+
+    \section2 InterpolationType enum
+
+    Passed to \l setInterpolation() and \l addKeyframe():
+
+    \table
+    \header \li Value \li Name
+    \row \li 0 \li DiscreteInterpolation
+    \row \li 1 \li LinearInterpolation
+    \row \li 2 \li SmoothLooseInterpolation
+    \row \li 3 \li SmoothNaturalInterpolation
+    \row \li 4 \li SmoothTightInterpolation
+    \row \li 5–7 \li EaseInSinusoidal / EaseOutSinusoidal / EaseInOutSinusoidal
+    \row \li 8–10 \li EaseIn/Out/InOutQuadratic
+    \row \li 11–13 \li EaseIn/Out/InOutCubic
+    \row \li 14–16 \li EaseIn/Out/InOutQuartic
+    \row \li 17–19 \li EaseIn/Out/InOutQuintic
+    \row \li 20–22 \li EaseIn/Out/InOutExponential
+    \row \li 23–25 \li EaseIn/Out/InOutCircular
+    \row \li 26–28 \li EaseIn/Out/InOutBack
+    \row \li 29–31 \li EaseIn/Out/InOutElastic
+    \row \li 32–34 \li EaseIn/Out/InOutBounce
+    \endtable
+*/
+
+/*!
+    \qmlsignal KeyframesModel::loaded()
+    \brief Emitted after the model has been populated for a new filter.
+*/
+
+/*!
+    \qmlsignal KeyframesModel::keyframeAdded(string parameter, int position)
+    \brief Emitted when a keyframe is added. \a parameter is the MLT property name;
+    \a position is the frame number.
+*/
+
 KeyframesModel::KeyframesModel(QObject *parent)
     : QAbstractItemModel(parent)
 {}
 
 KeyframesModel::~KeyframesModel() {}
+
+bool KeyframesModel::supportsLoop() const
+{
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (43 << 8))
+    return true;
+#else
+    return false;
+#endif
+}
 
 int KeyframesModel::rowCount(const QModelIndex &parent) const
 {
@@ -175,11 +239,19 @@ QVariant KeyframesModel::data(const QModelIndex &index, int role) const
                         QString units = m_metadata->keyframes()
                                             ->parameter(m_metadataIndex[index.internalId()])
                                             ->units();
-                        return QStringLiteral("%1 - %2\n%3%4")
-                            .arg(QmlApplication::singleton().timeFromFrames(position))
-                            .arg(type)
-                            .arg(value)
-                            .arg(units);
+                        QString description = QStringLiteral("%1 - %2\n%3%4")
+                                                  .arg(QmlApplication::singleton().timeFromFrames(
+                                                      position))
+                                                  .arg(type)
+                                                  .arg(value)
+                                                  .arg(units);
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (43 << 8))
+                        if (animation.get_loop() && animation.key_count() >= 2
+                            && index.row() == animation.key_count() - 1)
+                            description += tr(
+                                "\nLoop endpoint (playback wraps to the first value)");
+#endif
+                        return description;
                     }
                     case FrameNumberRole:
                         return position;
@@ -294,6 +366,14 @@ QVariant KeyframesModel::data(const QModelIndex &index, int role) const
                 max = 0;
             return max;
         }
+        case LoopRole: {
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (43 << 8))
+            Mlt::Animation animation = m_filter->getAnimation(m_propertyNames[index.row()]);
+            return animation.is_valid() && animation.get_loop();
+#else
+            return false;
+#endif
+        }
         default:
             break;
         }
@@ -333,6 +413,7 @@ QHash<int, QByteArray> KeyframesModel::roleNames() const
     roles[MaximumValueRole] = "maximum";
     roles[LowestValueRole] = "lowest";
     roles[HighestValueRole] = "highest";
+    roles[LoopRole] = "isLoop";
     roles[FrameNumberRole] = "frame";
     roles[KeyframeTypeRole] = "interpolation";
     roles[PrevKeyframeTypeRole] = "prevInterpolation";
@@ -363,6 +444,12 @@ void KeyframesModel::load(QmlFilter *filter, QmlMetadata *meta)
     emit loaded();
 }
 
+/*!
+    \qmlmethod bool KeyframesModel::remove(int parameterIndex, int keyframeIndex)
+    \brief Removes the keyframe at \a keyframeIndex on parameter \a parameterIndex.
+    Returns \c true on success.
+*/
+
 bool KeyframesModel::remove(int parameterIndex, int keyframeIndex)
 {
     bool error = true;
@@ -388,8 +475,7 @@ bool KeyframesModel::remove(int parameterIndex, int keyframeIndex)
                         m_filter->updateUndoCommand(key);
                     }
                 }
-                mlt_event_data eventData = mlt_event_data_from_string(name.toUtf8().constData());
-                mlt_events_fire(m_filter->service().get_properties(), "property-changed", eventData);
+                notifyPropertyChanged(m_filter->service(), name);
                 QModelIndex modelIndex;
                 if (keyframeIndex > 0) {
                     modelIndex = index(keyframeIndex - 1, 0, index(parameterIndex));
@@ -447,6 +533,12 @@ int KeyframesModel::nextKeyframePosition(int parameterIndex, int currentPosition
     return result;
 }
 
+/*!
+    \qmlmethod int KeyframesModel::keyframeIndex(int parameterIndex, int currentPosition)
+    \brief Returns the keyframe index at time \a currentPosition for the given \a parameterIndex,
+    or \c -1 if no keyframe exists at that position.
+*/
+
 int KeyframesModel::keyframeIndex(int parameterIndex, int currentPosition)
 {
     int result = -1;
@@ -466,10 +558,22 @@ int KeyframesModel::keyframeIndex(int parameterIndex, int currentPosition)
     return result;
 }
 
+/*!
+    \qmlmethod int KeyframesModel::parameterIndex(string propertyName)
+    \brief Returns the row index of the parameter identified by \a propertyName, or \c -1.
+*/
+
 int KeyframesModel::parameterIndex(const QString &propertyName) const
 {
     return m_propertyNames.indexOf(propertyName);
 }
+
+/*!
+    \qmlmethod bool KeyframesModel::setInterpolation(int parameterIndex, int keyframeIndex, int type)
+    \brief Sets the interpolation \a type for the keyframe at \a keyframeIndex on \a parameterIndex.
+    \a type is a value from the \c InterpolationType enum.
+    Returns \c true on success.
+*/
 
 bool KeyframesModel::setInterpolation(int parameterIndex, int keyframeIndex, InterpolationType type)
 {
@@ -489,8 +593,7 @@ bool KeyframesModel::setInterpolation(int parameterIndex, int keyframeIndex, Int
                         m_filter->updateUndoCommand(key);
                     }
                 }
-                mlt_event_data eventData = mlt_event_data_from_string(name.toUtf8().constData());
-                mlt_events_fire(m_filter->service().get_properties(), "property-changed", eventData);
+                notifyPropertyChanged(m_filter->service(), name);
                 QModelIndex modelIndex = index(keyframeIndex, 0, index(parameterIndex));
                 emit dataChanged(modelIndex,
                                  modelIndex,
@@ -512,6 +615,11 @@ bool KeyframesModel::setInterpolation(int parameterIndex, int keyframeIndex, Int
                     << "to type" << type;
     return error;
 }
+
+/*!
+    \qmlmethod void KeyframesModel::setKeyframePosition(int parameterIndex, int keyframeIndex, int position)
+    \brief Moves the keyframe at \a keyframeIndex on \a parameterIndex to \a position (in frames).
+*/
 
 void KeyframesModel::setKeyframePosition(int parameterIndex, int keyframeIndex, int position)
 {
@@ -562,8 +670,7 @@ void KeyframesModel::setKeyframePosition(int parameterIndex, int keyframeIndex, 
             m_filter->updateUndoCommand(key);
         }
     }
-    mlt_event_data eventData = mlt_event_data_from_string(name.toUtf8().constData());
-    mlt_events_fire(m_filter->service().get_properties(), "property-changed", eventData);
+    notifyPropertyChanged(m_filter->service(), name);
     QModelIndex modelIndex = index(keyframeIndex, 0, index(parameterIndex));
     emit dataChanged(modelIndex, modelIndex, QVector<int>() << FrameNumberRole << NameRole);
     updateNeighborsMinMax(parameterIndex, keyframeIndex);
@@ -571,6 +678,17 @@ void KeyframesModel::setKeyframePosition(int parameterIndex, int keyframeIndex, 
     emit m_filter->propertyChanged(name.toUtf8().constData());
     m_filter->endUndoCommand();
 }
+
+/*!
+    \qmlmethod void KeyframesModel::addKeyframe(int parameterIndex, double value, int position, int type)
+    \brief Adds a keyframe at time \a position for \a parameterIndex with numeric \a value and
+    interpolation \a type.
+*/
+
+/*!
+    \qmlmethod void KeyframesModel::addKeyframe(int parameterIndex, int position)
+    \brief Adds a keyframe at time \a position for \a parameterIndex using the current filter value.
+*/
 
 void KeyframesModel::addKeyframe(int parameterIndex,
                                  double value,
@@ -652,6 +770,10 @@ void KeyframesModel::addKeyframe(int parameterIndex, int position)
                     value = m_filter->getDouble(key, position);
                     m_filter->set(key, value, position, keyframeType);
                 }
+                for (auto &key : parameter->gangedRectProperties()) {
+                    const auto rect = m_filter->getRect(key, position);
+                    m_filter->set(key, rect, position, keyframeType);
+                }
                 m_filter->blockSignals(false);
                 emit keyframeAdded(name, position);
                 m_filter->endUndoCommand();
@@ -660,6 +782,12 @@ void KeyframesModel::addKeyframe(int parameterIndex, int position)
         onFilterChanged(name);
     }
 }
+
+/*!
+    \qmlmethod void KeyframesModel::setKeyframeValue(int parameterIndex, int keyframeIndex, double value)
+    \brief Sets the numeric \a value of an existing keyframe on parameter \a parameterIndex
+    at \a keyframeIndex.
+*/
 
 void KeyframesModel::setKeyframeValue(int parameterIndex, int keyframeIndex, double value)
 {
@@ -715,6 +843,12 @@ void KeyframesModel::setKeyframeValue(int parameterIndex, int keyframeIndex, dou
                      QVector<int>() << LowestValueRole << HighestValueRole);
     m_filter->endUndoCommand();
 }
+
+/*!
+    \qmlmethod void KeyframesModel::setKeyframeValuePosition(int parameterIndex, int keyframeIndex, double value, int position)
+    \brief Sets both the \a value and time \a position of keyframe \a keyframeIndex on
+    parameter \a parameterIndex in one operation.
+*/
 
 void KeyframesModel::setKeyframeValuePosition(int parameterIndex,
                                               int keyframeIndex,
@@ -791,6 +925,56 @@ void KeyframesModel::setKeyframeValuePosition(int parameterIndex,
     m_filter->endUndoCommand();
 }
 
+/*!
+    \qmlmethod void KeyframesModel::setLoop(int parameterIndex, bool loop)
+    \brief Sets whether the keyframes of parameter \a parameterIndex repeat.
+
+    The last keyframe is the interpolation target; its frame evaluates to the first value.
+*/
+
+void KeyframesModel::setLoop(int parameterIndex, bool loop)
+{
+#if LIBMLT_VERSION_INT >= ((7 << 16) + (43 << 8))
+    if (!m_filter || parameterIndex < 0 || parameterIndex >= m_propertyNames.count())
+        return;
+    QString name = m_propertyNames[parameterIndex];
+    auto parameter = m_metadata->keyframes()->parameter(m_metadataIndex[parameterIndex]);
+    QStringList names = QStringList() << name << parameter->gangedProperties()
+                                      << parameter->gangedRectProperties();
+    m_filter->startUndoParameterCommand(loop ? tr("Enable keyframe loop")
+                                             : tr("Disable keyframe loop"));
+    for (auto &key : names) {
+        Mlt::Animation animation = m_filter->getAnimation(key);
+        if (animation.is_valid() && animation.get_loop() != loop) {
+            animation.set_loop(loop);
+            // Regenerate the property string so that the undo state includes the loop.
+            m_filter->service().get(key.toUtf8().constData());
+            m_filter->updateUndoCommand(key);
+        }
+    }
+    m_filter->endUndoCommand();
+    notifyPropertyChanged(m_filter->service(), name);
+    emit dataChanged(index(parameterIndex),
+                     index(parameterIndex),
+                     QVector<int>() << LoopRole << LowestValueRole << HighestValueRole);
+    if (m_keyframeCounts[parameterIndex] > 0)
+        emit dataChanged(index(0, 0, index(parameterIndex)),
+                         index(m_keyframeCounts[parameterIndex] - 1, 0, index(parameterIndex)),
+                         QVector<int>() << NumericValueRole << NameRole);
+    emit m_filter->changed(name);
+    emit m_filter->propertyChanged(name);
+#else
+    Q_UNUSED(parameterIndex)
+    Q_UNUSED(loop)
+    LOG_ERROR() << "Keyframe looping requires MLT 7.43.0 or newer";
+#endif
+}
+
+/*!
+    \qmlmethod bool KeyframesModel::isKeyframe(int parameterIndex, int position)
+    \brief Returns \c true if a keyframe exists at time \a position for \a parameterIndex.
+*/
+
 bool KeyframesModel::isKeyframe(int parameterIndex, int position)
 {
     if (m_filter && parameterIndex < m_propertyNames.count()) {
@@ -800,6 +984,11 @@ bool KeyframesModel::isKeyframe(int parameterIndex, int position)
     }
     return false;
 }
+
+/*!
+    \qmlmethod bool KeyframesModel::advancedKeyframesInUse()
+    \brief Returns \c true if the filter is currently using advanced (per-keyframe) interpolation.
+*/
 
 bool KeyframesModel::advancedKeyframesInUse()
 {
@@ -811,6 +1000,11 @@ bool KeyframesModel::advancedKeyframesInUse()
         }
     return false;
 }
+
+/*!
+    \qmlmethod void KeyframesModel::removeAdvancedKeyframes()
+    \brief Converts all advanced keyframes to simple (linear) keyframes.
+*/
 
 void KeyframesModel::removeAdvancedKeyframes()
 {
@@ -830,10 +1024,20 @@ void KeyframesModel::removeAdvancedKeyframes()
     }
 }
 
+/*!
+    \qmlmethod bool KeyframesModel::simpleKeyframesInUse()
+    \brief Returns \c true if the filter is currently using simple (two-keyframe) animation.
+*/
+
 bool KeyframesModel::simpleKeyframesInUse()
 {
     return m_filter && m_metadata && (m_filter->animateIn() > 0 || m_filter->animateOut() > 0);
 }
+
+/*!
+    \qmlmethod void KeyframesModel::removeSimpleKeyframes()
+    \brief Removes the simple keyframe animation, returning the filter to a static state.
+*/
 
 void KeyframesModel::removeSimpleKeyframes()
 {
@@ -915,6 +1119,11 @@ void KeyframesModel::removeSimpleKeyframes()
     }
 }
 
+/*!
+    \qmlmethod void KeyframesModel::reload()
+    \brief Reloads the model from the current filter, refreshing all parameter and keyframe rows.
+*/
+
 void KeyframesModel::reload()
 {
     beginResetModel();
@@ -934,6 +1143,8 @@ void KeyframesModel::reload()
 
 void KeyframesModel::onFilterChanged(const QString &property)
 {
+    if (m_filter->animateIn() > 0 || m_filter->animateOut() > 0)
+        return;
     bool isKeyframeProperty = false;
     for (int p = 0; p < m_metadata->keyframes()->parameterCount() && isKeyframeProperty == false;
          p++) {
@@ -967,13 +1178,19 @@ void KeyframesModel::onFilterChanged(const QString &property)
         }
         beginInsertRows(index(i), 0, m_keyframeCounts[i] - 1);
         endInsertRows();
-        emit dataChanged(index(i), index(i), QVector<int>() << LowestValueRole << HighestValueRole);
+        emit dataChanged(index(i),
+                         index(i),
+                         QVector<int>() << LoopRole << LowestValueRole << HighestValueRole);
     } else {
-        // Keyframe count is unchanged. A value must have changed.
-        emit dataChanged(index(i), index(i), QVector<int>() << LowestValueRole << HighestValueRole);
+        // A replacement curve can change positions and interpolation without changing key count.
+        emit dataChanged(index(i),
+                         index(i),
+                         QVector<int>() << LoopRole << LowestValueRole << HighestValueRole);
         emit dataChanged(index(0, 0, index(i)),
                          index(m_keyframeCounts[i] - 1, 0, index(i)),
-                         QVector<int>() << NumericValueRole << NameRole);
+                         QVector<int>()
+                             << NumericValueRole << NameRole << FrameNumberRole << KeyframeTypeRole
+                             << PrevKeyframeTypeRole << MinimumFrameRole << MaximumFrameRole);
     }
 }
 
@@ -1031,4 +1248,61 @@ void KeyframesModel::updateNeighborsMinMax(int parameterIndex, int keyframeIndex
 QStringList KeyframesModel::gangedProperties(int parameterIndex) const
 {
     return m_metadata->keyframes()->parameter(m_metadataIndex[parameterIndex])->gangedProperties();
+}
+
+void KeyframesModel::matchFirstValue(int parameterIndex)
+{
+    if (!m_filter || parameterIndex < 0 || parameterIndex >= m_propertyNames.count()) {
+        LOG_ERROR() << "Invalid parameter index" << parameterIndex;
+        return;
+    }
+    const QString name = m_propertyNames[parameterIndex];
+    auto parameter = m_metadata->keyframes()->parameter(m_metadataIndex[parameterIndex]);
+    QStringList names = QStringList() << name << parameter->gangedProperties()
+                                      << parameter->gangedRectProperties();
+    names.removeDuplicates();
+    m_filter->startUndoParameterCommand(tr("Match First Keyframe Value"));
+    for (const auto &key : names) {
+        const char *serializedAnimation = m_filter->service().get(qUtf8Printable(key));
+        if (!serializedAnimation)
+            continue;
+        // Keep the positional read and edit from overwriting the live animation's cached string.
+        Mlt::Properties properties;
+        properties.set_lcnumeric(mlt_properties_get_lcnumeric(m_filter->service().get_properties()));
+        properties.set("_profile", m_filter->service().get_data("_profile"), 0);
+        properties.set_string(qUtf8Printable(key), serializedAnimation);
+        const int length = m_filter->duration();
+        properties.anim_get(qUtf8Printable(key), 0, length);
+        Mlt::Animation animation = properties.get_animation(qUtf8Printable(key));
+        if (!animation.is_valid() || animation.key_count() < 2)
+            continue;
+        const int lastIndex = animation.key_count() - 1;
+        const int lastFrame = animation.key_get_frame(lastIndex);
+        const auto lastType = animation.key_get_type(lastIndex);
+        const char *firstValue = properties.anim_get(qUtf8Printable(key),
+                                                     animation.key_get_frame(0),
+                                                     length);
+        if (!firstValue) {
+            LOG_ERROR() << "Failed to read first keyframe value" << key;
+            continue;
+        }
+        const QString value = QString::fromUtf8(firstValue);
+        if (properties.anim_set(qUtf8Printable(key), qUtf8Printable(value), lastFrame, length)) {
+            LOG_ERROR() << "Failed to match keyframe value" << key;
+        } else if (animation.key_set_type(lastIndex, lastType)) {
+            LOG_ERROR() << "Failed to restore keyframe type" << key;
+        } else {
+            animation.interpolate();
+            const char *updatedAnimation = properties.get(qUtf8Printable(key));
+            if (!updatedAnimation
+                || m_filter->service().set_string(qUtf8Printable(key), updatedAnimation)) {
+                LOG_ERROR() << "Failed to publish matched keyframe value" << key;
+            } else {
+                m_filter->updateUndoCommand(key);
+            }
+        }
+    }
+    m_filter->endUndoCommand();
+    emit m_filter->changed(name);
+    emit m_filter->propertyChanged(name);
 }

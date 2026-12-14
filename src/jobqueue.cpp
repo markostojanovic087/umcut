@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2024 Meltytech, LLC
+ * Copyright (c) 2012-2025 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -20,8 +20,14 @@
 #include "Logger.h"
 
 #include <QtWidgets>
-#if defined(Q_OS_WIN) && (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+#ifdef Q_OS_WIN
 #include "windowstools.h"
+#endif
+#ifdef Q_OS_MAC
+#include "macos.h"
+#endif
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+#include "linuxtools.h"
 #endif
 
 JobQueue::JobQueue(QObject *parent)
@@ -97,16 +103,34 @@ void JobQueue::onProgressUpdated(QStandardItem *standardItem, int percent)
                 if (percent > 2)
                     remaining = time.toString();
                 remaining = QStringLiteral("%1% (%2)").arg(percent).arg(remaining);
+            } else if (percent < 0) {
+                remaining = QTime(0, 0).addSecs(-percent).toString();
             }
             standardItem->setText(remaining);
             standardItem = JOBS.item(standardItem->row(), JobQueue::COLUMN_ICON);
             if (standardItem)
                 standardItem->setIcon(icon);
+            percent = std::clamp(percent, 0, 100);
+#ifdef Q_OS_WIN
+            if (job->paused())
+                WindowsTaskbarButton::getInstance().pauseProgress(percent);
+            else
+                WindowsTaskbarButton::getInstance().setProgress(percent);
+#endif
+#ifdef Q_OS_MAC
+            if (job->paused())
+                macosPauseDockProgress(percent);
+            else
+                macosSetDockProgress(percent);
+#endif
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+            if (job->paused())
+                linuxPauseLauncherProgress(percent);
+            else
+                linuxSetLauncherProgress(percent);
+#endif
         }
     }
-#if defined(Q_OS_WIN) && (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-    WindowsTaskbarButton::getInstance().setProgress(percent);
-#endif
 }
 
 void JobQueue::onFinished(AbstractJob *job, bool isSuccess, QString time)
@@ -137,8 +161,14 @@ void JobQueue::onFinished(AbstractJob *job, bool isSuccess, QString time)
         if (item)
             item->setIcon(icon);
     }
-#if defined(Q_OS_WIN) && (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-    WindowsTaskbarButton::getInstance().resetProgress();
+#ifdef Q_OS_WIN
+    WindowsTaskbarButton::getInstance().finishProgress(isSuccess, job->stopped());
+#endif
+#ifdef Q_OS_MAC
+    macosFinishDockProgress(isSuccess, job->stopped());
+#endif
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    linuxFinishLauncherProgress(isSuccess, job->stopped());
 #endif
 
     startNextJob();

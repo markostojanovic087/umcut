@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2024 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -33,10 +33,12 @@ MetadataModel::MetadataModel(QObject *parent)
     , m_isClipProducer(true)
     , m_filterMask(HiddenMaskBit)
 {
-    if (Settings.playerGPU()) {
-        m_filterMask |= gpuIncompatibleMaskBit;
+    if (Settings.isVulkan()) {
+        m_filterMask |= gpuIncompatibleMaskBit | needsGPUMaskBit;
+    } else if (Settings.isMovit()) {
+        m_filterMask |= gpuIncompatibleMaskBit | needsVulkanMaskBit;
     } else {
-        m_filterMask |= needsGPUMaskBit;
+        m_filterMask |= needsGPUMaskBit | needsVulkanMaskBit;
     }
     setSourceModel(new InternalMetadataModel(this));
 }
@@ -148,6 +150,24 @@ void InternalMetadataModel::add(QmlMetadata *data)
     data->setParent(this);
 }
 
+void MetadataModel::setHidden(const QString &objectName, bool hidden)
+{
+    static_cast<InternalMetadataModel *>(sourceModel())->setHidden(objectName, hidden);
+}
+
+void InternalMetadataModel::setHidden(const QString &objectName, bool hidden)
+{
+    for (int i = 0; i < m_list.size(); i++) {
+        QmlMetadata *data = m_list[i];
+        if (data->objectName() == objectName) {
+            data->setIsHidden(hidden);
+            data->filterMask = computeFilterMask(data);
+            emit dataChanged(index(i), index(i));
+            break;
+        }
+    }
+}
+
 QmlMetadata *MetadataModel::get(int row) const
 {
     auto sourceIndex = mapToSource(index(row, 0));
@@ -194,7 +214,7 @@ bool MetadataModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourcePar
     if (meta->filterMask & m_filterMask) {
         return false;
     }
-    if (Settings.playerGPU() && meta->needsGPU()
+    if ((Settings.isMovit() || Settings.isVulkan()) && meta->needsGPU()
         && MAIN.filterController()->isOutputTrackSelected()) {
         return false;
     }
@@ -214,7 +234,7 @@ bool MetadataModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourcePar
                 return false;
             break;
         case LinkFilter:
-            if (meta->type() != QmlMetadata::Link)
+            if (meta->type() != QmlMetadata::Link || meta->isAudio())
                 return false;
             break;
         case FilterSetFilter:
@@ -288,7 +308,9 @@ unsigned InternalMetadataModel::computeFilterMask(const QmlMetadata *meta)
         mask |= MetadataModel::outputOnlyMaskBit;
     if (!meta->isGpuCompatible())
         mask |= MetadataModel::gpuIncompatibleMaskBit;
-    if (meta->needsGPU())
+    if (meta->isVulkan())
+        mask |= MetadataModel::needsVulkanMaskBit;
+    else if (meta->needsGPU())
         mask |= MetadataModel::needsGPUMaskBit;
     if (meta->type() == QmlMetadata::Link)
         mask |= MetadataModel::linkMaskBit;

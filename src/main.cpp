@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2024 Meltytech, LLC
+ * Copyright (c) 2011-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,16 +18,23 @@
 #include "ConsoleAppender.h"
 #include "FileAppender.h"
 #include "Logger.h"
+#include "api/apidocs.h"
+#include "gpuinfo.h"
 #include "mainwindow.h"
 #include "settings.h"
+#include "vulkanpreview.h"
 
 #include <framework/mlt_log.h>
 #include <QCommandLineParser>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QProcess>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSysInfo>
+#include <QTimer>
 #include <QtGlobal>
 #include <QtWidgets>
 
@@ -47,7 +54,71 @@ __declspec(dllexport) DWORD AmdPowerXpressRequestHighPerformance = 0x00000001;
 }
 #endif
 
-static const int kMaxCacheCount = 5000;
+static constexpr int kMaxCacheCount = 5000;
+constexpr const auto kWatchdogTimeoutMs = 30000;
+constexpr const auto kWatchdogEnvVar = "SHOTCUT_WATCHDOG";
+// How long the watchdog parent waits for kStartupReadyMarker before assuming the child is hung.
+constexpr const auto kStartupHangTimeoutMs = 240000;
+// Printed by the child to stdout once its main window is shown; watched for by the parent.
+constexpr const auto kStartupReadyMarker = "[Info   ] Shotcut window shown";
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+static QString s_qpaPlatformNote;
+
+// ShotcutSettings is not available yet: this runs before QCoreApplication.
+static bool vulkanFromSettings(QSettings &settings, QString *detail)
+{
+    const bool oldVideoOutput
+        = settings.value(QStringLiteral("player/oldVideoOutput"), false).toBool();
+    const int processingMode
+        = settings.value(QStringLiteral("processingMode"), int(ShotcutSettings::Native8Cpu)).toInt();
+    const int drawMethod = settings.value(QStringLiteral("opengl"), Qt::AA_UseDesktopOpenGL).toInt();
+    if (VulkanPreview::sceneGraphIsVulkan(oldVideoOutput, processingMode, drawMethod)) {
+        if (VulkanPreview::forcesVulkanSceneGraph(processingMode))
+            *detail = QStringLiteral("processingMode=LinearVulkan from %1").arg(settings.fileName());
+        else
+            *detail = QStringLiteral("opengl=%1 from %2").arg(drawMethod).arg(settings.fileName());
+        return true;
+    }
+    *detail = QStringLiteral("opengl=%1 from %2").arg(drawMethod).arg(settings.fileName());
+    // Old video output forces OpenGL, but a saved Vulkan display method
+    // still selects the XWayland platform.
+    return oldVideoOutput && drawMethod == QSGRendererInterface::Vulkan;
+}
+
+// Read the stored drawing method before QApplication exists (the QPA platform
+// plugin must be chosen before that). LinearVulkan selects Vulkan even when
+// the saved old video output is on. That option is forced off in this mode.
+static bool isVulkanDrawMethod(int argc, char **argv, QString *detail)
+{
+    if (::qgetenv("QSG_RHI_BACKEND").toLower() == QByteArrayLiteral("vulkan")) {
+        *detail = QStringLiteral("QSG_RHI_BACKEND=vulkan");
+        return true;
+    }
+    QString appDataDir;
+    for (int i = 1; i < argc; i++) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (arg.startsWith(QStringLiteral("--appdata="))) {
+            appDataDir = arg.mid(10);
+            break;
+        } else if (arg == QStringLiteral("--appdata") && i + 1 < argc) {
+            appDataDir = QString::fromLocal8Bit(argv[i + 1]);
+            break;
+        }
+    }
+    if (appDataDir.isEmpty()) {
+        QSettings settings(QSettings::NativeFormat,
+                           QSettings::UserScope,
+                           QStringLiteral("Meltytech"),
+                           QStringLiteral("Shotcut"));
+        appDataDir = settings.value(QStringLiteral("appdatadir")).toString();
+        if (appDataDir.isEmpty() || !QFile::exists(appDataDir + QStringLiteral("/shotcut.ini")))
+            return vulkanFromSettings(settings, detail);
+    }
+    QSettings settings(appDataDir + QStringLiteral("/shotcut.ini"), QSettings::IniFormat);
+    return vulkanFromSettings(settings, detail);
+}
+#endif
 
 static void mlt_log_handler(void *service, int mlt_level, const char *format, va_list args)
 {
@@ -110,6 +181,7 @@ public:
     QTranslator qtBaseTranslator;
     QTranslator shotcutTranslator;
     QStringList resourceArg;
+    QStringList fileOpenEventArgs;
     bool isFullScreen;
     QString appDirArg;
 
@@ -165,6 +237,11 @@ public:
         QCommandLineOption gpuOption("gpu",
                                      QCoreApplication::translate("main", "Use GPU processing."));
         parser.addOption(gpuOption);
+        QCommandLineOption experimentalOption(
+            "experimental",
+            QCoreApplication::translate("main",
+                                        "Enable experimental features (add-on filters menu)."));
+        parser.addOption(experimentalOption);
         QCommandLineOption clearRecentOption("clear-recent",
                                              QCoreApplication::translate("main",
                                                                          "Clear Recent on Exit"));
@@ -198,7 +275,7 @@ public:
         QCommandLineOption sdlAudioDriverOption(
             "SDL_AUDIODRIVER",
             QCoreApplication::translate("main", "Which operating system audio API to use: %1")
-                .arg("directsound, wasapi, winmm"),
+                .arg("directsound, wasapi"),
             QCoreApplication::translate("main", "string"),
             "wasapi");
         parser.addOption(sdlAudioDriverOption);
@@ -232,12 +309,17 @@ public:
 #endif
         setProperty("noupgrade", parser.isSet(noupgradeOption));
         setProperty("clearRecent", parser.isSet(clearRecentOption));
+#ifdef QT_DEBUG
+        setProperty("experimental", true);
+#else
+        setProperty("experimental", parser.isSet(experimentalOption));
+#endif
         if (!parser.value(appDataOption).isEmpty()) {
             appDirArg = parser.value(appDataOption);
             ShotcutSettings::setAppDataForSession(appDirArg);
         }
         if (parser.isSet(gpuOption))
-            Settings.setPlayerGPU(true);
+            Settings.setProcessingMode(ShotcutSettings::Linear10GpuCpu);
         if (!parser.positionalArguments().isEmpty())
             resourceArg = parser.positionalArguments();
 
@@ -271,10 +353,6 @@ public:
 
 #if defined(Q_OS_WIN)
         dir.setPath(appPath);
-#elif !defined(Q_OS_MAC)
-        if (Settings.drawMethod() == Qt::AA_UseSoftwareOpenGL && !Settings.playerGPU()) {
-            ::qputenv("LIBGL_ALWAYS_SOFTWARE", "1");
-        }
 #endif
         // Load translations
         QString locale = Settings.language();
@@ -321,17 +399,50 @@ protected:
     {
         if (event->type() == QEvent::FileOpen) {
             QFileOpenEvent *openEvent = static_cast<QFileOpenEvent *>(event);
-            resourceArg << openEvent->file();
+            if (mainWindow) {
+                mainWindow->openMultiple(QStringList() << openEvent->file());
+            } else {
+                // Running as the watchdog parent — forward to the child via IPC.
+                // The child may need several seconds to start its IPC server,
+                // so retry the connection with 1-second intervals.
+                bool sent = false;
+                for (int i = 0; i < 15 && !sent; ++i) {
+                    QLocalSocket socket;
+                    socket.connectToServer("shotcut-file-open");
+                    if (socket.waitForConnected(1000)) {
+                        socket.write(openEvent->file().toUtf8());
+                        socket.waitForBytesWritten(500);
+                        socket.disconnectFromServer();
+                        sent = true;
+                    }
+                }
+                if (!sent)
+                    fileOpenEventArgs << openEvent->file();
+            }
             return true;
-        } else
-            return QApplication::event(event);
+        }
+        return QApplication::event(event);
     }
 };
 
 int main(int argc, char **argv)
 {
-#if defined(Q_OS_WIN) && defined(QT_DEBUG) && !defined(__ARM_ARCH)
+    // Documentation uses only meta-objects, not the GUI or media engine.
+    if (argc > 1
+        && (!qstrcmp(argv[1], "--check-api-docs") || !qstrcmp(argv[1], "--generate-api-docs"))) {
+        QCoreApplication app(argc, argv);
+        return Shotcut::Api::runDocumentationCommand(app.arguments());
+    }
+#if defined(Q_OS_WIN) && defined(QT_DEBUG)
+    // Attach to a parent console for console logging.
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE *dummy;
+        freopen_s(&dummy, "CONOUT$", "w", stdout);
+        freopen_s(&dummy, "CONOUT$", "w", stderr);
+    }
+#if !defined(__ARM_ARCH)
     ExcHndlInit();
+#endif
 #endif
 #ifndef QT_DEBUG
     ::qputenv("QT_LOGGING_RULES", "*.warning=false");
@@ -370,6 +481,8 @@ int main(int argc, char **argv)
         qputenv("QT_MEDIA_BACKEND", "windows");
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "windows:altgr");
+#elif defined(BUILD_MINIMAL_MEDIA_BACKEND)
+        qputenv("QT_MEDIA_BACKEND", "minimal");
 #else
         ;
 #endif
@@ -392,24 +505,70 @@ int main(int argc, char **argv)
         }
     }
     removeMacosTabBar();
+    QCoreApplication::setAttribute(Qt::AA_DontShowIconsInMenus);
 #endif
 
-#if defined(Q_OS_WIN)
-    // Windows can use Direct3D or OpenGL
-#elif defined(Q_OS_MAC)
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
-    QCoreApplication::setAttribute(Qt::AA_DontShowIconsInMenus);
-#else
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
-    QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
-    QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+    // QtWayland does not draw its client-side window decorations (title bar,
+    // resize borders) on a Vulkan surface, so a Wayland session using the Vulkan
+    // drawing method gets an undecorated window. Use XWayland instead, where the
+    // decorations are drawn by the X11 window manager and Vulkan still works.
+    // This must happen before QApplication is constructed.
+    {
+        const QByteArray platformEnv = ::qgetenv("QT_QPA_PLATFORM").toLower();
+        // QT_QPA_PLATFORM may be a ';'-separated preference list, e.g. "wayland;xcb".
+        const bool isWayland
+            = platformEnv.isEmpty()
+                  ? (::qgetenv("XDG_SESSION_TYPE").toLower() == QByteArrayLiteral("wayland")
+                     || ::qEnvironmentVariableIsSet("WAYLAND_DISPLAY"))
+                  : platformEnv.split(';').constFirst().startsWith(QByteArrayLiteral("wayland"));
+        const bool hasX11 = ::qEnvironmentVariableIsSet("DISPLAY");
+        QString drawMethodDetail;
+        const bool isVulkan = isVulkanDrawMethod(argc, argv, &drawMethodDetail);
+        s_qpaPlatformNote = QStringLiteral("QT_QPA_PLATFORM=\"%1\" wayland=%2 x11=%3 %4")
+                                .arg(QString::fromLocal8Bit(platformEnv))
+                                .arg(isWayland)
+                                .arg(hasX11)
+                                .arg(drawMethodDetail);
+        if (isWayland && isVulkan && hasX11) {
+            ::qputenv("QT_QPA_PLATFORM", "xcb");
+            s_qpaPlatformNote.append(
+                QStringLiteral(" - using XWayland because Wayland has no window decorations "
+                               "with Vulkan"));
+        }
+    }
 #endif
 
     Application a(argc, argv);
     int result = EXIT_SUCCESS;
 #ifdef Q_OS_WIN
-    if (::qEnvironmentVariableIsSet("QSG_RHI_BACKEND")) {
+    // Direct the user-selected physical GPU to be used by the Qt RHI (Direct3D)
+    // preview/UI via QT_D3D_ADAPTER_INDEX and by the FFmpeg hardware decoder via
+    // MLT_AVFORMAT_HWACCEL_DEVICE. These must be set before the RHI is initialized (the
+    // adapter index is read lazily when the first scene-graph window is created). In
+    // release builds the watchdog child process, and the melt export subprocess, inherit
+    // this environment. Values already set by the user take precedence. The adapter index
+    // is resolved live from the GPU's stable vendor+device identity because some drivers
+    // enumerate adapters in an unstable order across runs. See gpuinfo.cpp and Settings.
+    {
+        const uint gpuVendorId = Settings.gpuAdapterVendorId();
+        if (gpuVendorId != 0) {
+            const int gpuAdapterIndex = gpuAdapterIndexFor(gpuVendorId,
+                                                           Settings.gpuAdapterDeviceId());
+            if (gpuAdapterIndex >= 0) {
+                const QByteArray index = QByteArray::number(gpuAdapterIndex);
+                if (!qEnvironmentVariableIsSet("QT_D3D_ADAPTER_INDEX"))
+                    ::qputenv("QT_D3D_ADAPTER_INDEX", index);
+                if (!qEnvironmentVariableIsSet("MLT_AVFORMAT_HWACCEL_DEVICE"))
+                    ::qputenv("MLT_AVFORMAT_HWACCEL_DEVICE", index);
+            }
+        }
+    }
 #endif
+#ifdef QT_DEBUG
+    ::qputenv(kWatchdogEnvVar, "1");
+#endif
+    if (::qEnvironmentVariableIsSet(kWatchdogEnvVar)) {
         QSplashScreen splash(QPixmap(":/icons/shotcut-logo-320x320.png"));
 
         // Log some basic info.
@@ -417,21 +576,54 @@ int main(int argc, char **argv)
 #if defined(Q_OS_WIN)
         LOG_INFO() << "Windows version" << QSysInfo::productVersion();
 #elif defined(Q_OS_MAC)
-    LOG_INFO() << "macOS version" << QSysInfo::productVersion();
+        LOG_INFO() << "macOS version" << QSysInfo::productVersion();
 #else
-    LOG_INFO() << "Linux version" << QSysInfo::productVersion();
-    ;
+        if (Settings.playerOldVideoOutput()) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+            QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
+            QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+        } else if (VulkanPreview::sceneGraphIsVulkan(Settings.playerOldVideoOutput(),
+                                                     Settings.processingMode(),
+                                                     Settings.drawMethod())) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        } else {
+            QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+        }
+        LOG_INFO() << "Linux version" << QSysInfo::productVersion();
+        LOG_INFO() << "QPA platform =" << a.platformName() << "-" << s_qpaPlatformNote;
 #endif
+        // Linear 16-bit GPU selects Vulkan here, before the first window.
+        // A safe-mode restart passes OpenGL and graphicsBackend() keeps it.
+        VulkanPreview::applyGraphicsApi();
         LOG_INFO() << "number of logical cores =" << QThread::idealThreadCount();
         LOG_INFO() << "locale =" << QLocale();
         LOG_INFO() << "install dir =" << a.applicationDirPath();
+        switch (QQuickWindow::graphicsApi()) {
+        case QSGRendererInterface::Direct3D11:
+            LOG_INFO() << "graphics backend = Direct3D 11";
+            break;
+        case QSGRendererInterface::Direct3D12:
+            LOG_INFO() << "graphics backend = Direct3D 12";
+            break;
+        case QSGRendererInterface::Metal:
+            LOG_INFO() << "graphics backend = Metal";
+            break;
+        case QSGRendererInterface::OpenGL:
+            LOG_INFO() << "graphics backend = OpenGL";
+            break;
+        case QSGRendererInterface::Vulkan:
+            LOG_INFO() << "graphics backend = Vulkan";
+            break;
+        default:
+            LOG_INFO() << "graphics backend = " << QQuickWindow::graphicsApi();
+            break;
+        }
         Settings.log();
 
-        // Expire old items from the qmlcache
-        splash.showMessage(QCoreApplication::translate("main", "Expiring cache..."),
-                           Qt::AlignRight | Qt::AlignVCenter);
         splash.show();
         a.processEvents();
+
+        // Expire old items from the qmlcache
         auto dir = QDir(
             QStandardPaths::standardLocations(QStandardPaths::CacheLocation).constFirst());
         if (dir.exists() && dir.cd("qmlcache")) {
@@ -451,24 +643,52 @@ int main(int argc, char **argv)
             }
         }
 
-        splash.showMessage(QCoreApplication::translate("main", "Loading plugins..."),
-                           Qt::AlignRight | Qt::AlignVCenter);
-        a.processEvents();
-
         a.setProperty("system-style", a.style()->objectName());
         MainWindow::changeTheme(Settings.theme());
         QQuickStyle::setStyle("Fusion");
 
+        VulkanPreview::publishAdapter();
+
         a.mainWindow = &MAIN;
+        // Tell the watchdog parent process (if any) that startup got far enough to show a window.
+        QObject::connect(a.mainWindow, &MainWindow::windowShown, []() {
+            ::fprintf(stdout, "%s\n", kStartupReadyMarker);
+            ::fflush(stdout);
+        });
         if (!a.appDirArg.isEmpty())
             a.mainWindow->hideSetDataDirectory();
-#if defined(Q_OS_WIN) || defined(Q_OS_MAC)
-        a.mainWindow->setProperty("windowOpacity", 0.0);
-#endif
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan)
+            a.mainWindow->setProperty("windowOpacity", 0.0);
+        // The embedded player is a QQuickWidget. Its scene graph adopts the
+        // top-level widget's VkDevice, so that device has to be created with
+        // the external-memory extensions and the placebo GPU.
+        if (VulkanPreview::usesSceneGraph()) {
+            // The device index has to be published before the native window
+            // is created. Creating the window can build the backing-store device.
+            VulkanPreview::prepareCompositor(nullptr);
+            a.mainWindow->winId();
+            VulkanPreview::prepareCompositor(a.mainWindow->windowHandle());
+        }
         a.mainWindow->show();
         a.processEvents();
         a.mainWindow->setFullScreen(a.isFullScreen);
         splash.finish(a.mainWindow);
+
+        // Set up a local IPC server so the watchdog parent can forward
+        // QFileOpenEvent file paths (e.g. files opened from Finder on macOS)
+        // to this child process which holds the actual main window.
+        QLocalServer fileOpenServer;
+        QLocalServer::removeServer("shotcut-file-open");
+        fileOpenServer.listen("shotcut-file-open");
+        QObject::connect(&fileOpenServer, &QLocalServer::newConnection, [&]() {
+            QLocalSocket *socket = fileOpenServer.nextPendingConnection();
+            QObject::connect(socket, &QLocalSocket::readyRead, [socket, &a]() {
+                QString filePath = QString::fromUtf8(socket->readAll());
+                if (!filePath.isEmpty() && a.mainWindow)
+                    a.mainWindow->openMultiple(QStringList() << filePath);
+                socket->deleteLater();
+            });
+        });
 
         if (!a.resourceArg.isEmpty()) {
             QStringList ls;
@@ -484,12 +704,6 @@ int main(int argc, char **argv)
         if (EXIT_RESTART == result || EXIT_RESET == result) {
             LOG_DEBUG() << "restarting app";
             ::qunsetenv("QT_QUICK_CONTROLS_CONF"); // See MainWindow::changeTheme()
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-            ::qputenv("LIBGL_ALWAYS_SOFTWARE",
-                      Settings.drawMethod() == Qt::AA_UseSoftwareOpenGL && !Settings.playerGPU()
-                          ? "1"
-                          : "0");
-#endif
             QProcess *restart = new QProcess;
             QStringList args = a.arguments();
             if (!args.isEmpty())
@@ -498,23 +712,102 @@ int main(int argc, char **argv)
             result = EXIT_SUCCESS;
         }
 
-#ifdef Q_OS_WIN
-    } else { // if (::qEnvironmentVariableIsSet("QSG_RHI_BACKEND"))
+    } else {
         // Run as a parent process to check if the child crashes on startup
-        QProcess *child = new QProcess;
+#ifdef Q_OS_MAC
+        macosHideFromDock();
+#endif
+        QProcess child;
         QStringList args = a.arguments();
         if (!args.isEmpty())
             args.removeFirst();
-        ::qputenv("QSG_RHI_BACKEND", "d3d11");
-        child->start(a.applicationFilePath(), args, QIODevice::NotOpen);
-        child->waitForFinished();
-        if (QProcess::CrashExit == child->exitStatus() || child->exitCode()) {
-            LOG_WARNING() << "child process failed, restarting in OpenGL mode";
-            ::qputenv("QSG_RHI_BACKEND", "opengl");
-            child->start(a.applicationFilePath(), args, QIODevice::NotOpen);
+        // Process any pending events to catch early QFileOpenEvents from macOS.
+        a.processEvents();
+        // If a file-open event arrived before the child starts, include it now.
+        if (!a.fileOpenEventArgs.isEmpty())
+            args << a.fileOpenEventArgs;
+        ::qputenv(kWatchdogEnvVar, "1");
+        child.setProcessChannelMode(QProcess::MergedChannels);
+        // Set by the readyRead handler once kStartupReadyMarker is seen in the child's output.
+        bool startupConfirmed = false;
+        // Accumulates recent output in case the marker straddles two reads.
+        QByteArray outputSearchBuffer;
+        QObject::connect(&child, &QProcess::readyRead, [&]() {
+            QByteArray output = child.readAll();
+            if (output.isEmpty())
+                return;
+            if (!startupConfirmed) {
+                outputSearchBuffer.append(output);
+                if (outputSearchBuffer.contains(kStartupReadyMarker)) {
+                    startupConfirmed = true;
+                    output.replace(QByteArray(kStartupReadyMarker) + '\n', "");
+                }
+                if (outputSearchBuffer.size() > 4096)
+                    outputSearchBuffer = outputSearchBuffer.right(4096);
+            }
+            if (!output.isEmpty()) {
+                ::fputs(output.constData(), stdout);
+                ::fflush(stdout);
+            }
+        });
+
+        struct ChildRunResult
+        {
+            qint64 elapsedMs;
+            bool hung;
+        };
+
+        auto runChildAndWait = [&](const char *backend) -> ChildRunResult {
+#ifdef Q_OS_WIN
+            ::qputenv("QSG_RHI_BACKEND", backend);
+#else
+            Q_UNUSED(backend);
+#endif
+            startupConfirmed = false;
+            outputSearchBuffer.clear();
+            QElapsedTimer timer;
+            timer.start();
+            child.start(a.applicationFilePath(), args, QIODevice::ReadOnly);
+            if (!child.waitForStarted()) {
+                LOG_WARNING() << "child process failed to start";
+                return {timer.elapsed(), false};
+            }
+            bool hung = false;
+            QTimer hangTimer;
+            hangTimer.setSingleShot(true);
+            QObject::connect(&hangTimer, &QTimer::timeout, [&]() {
+                if (!startupConfirmed) {
+                    hung = true;
+                    LOG_WARNING() << "child process appears hung during startup; terminating";
+                    child.kill();
+                }
+            });
+            hangTimer.start(kStartupHangTimeoutMs);
+            QEventLoop loop;
+            QObject::connect(&child, &QProcess::finished, &loop, &QEventLoop::quit);
+            loop.exec();
+            hangTimer.stop();
+            // Flush any output not yet delivered via readyRead.
+            const QByteArray remaining = child.readAll();
+            if (!remaining.isEmpty()) {
+                ::fputs(remaining.constData(), stdout);
+                ::fflush(stdout);
+            }
+            return {timer.elapsed(), hung};
+        };
+
+        const QByteArray graphicsBackend = VulkanPreview::graphicsBackend();
+        const auto firstRun = runChildAndWait(graphicsBackend.constData());
+        const bool firstRunCrashed = QProcess::CrashExit == child.exitStatus() || child.exitCode();
+        if (firstRun.hung || (firstRunCrashed && firstRun.elapsedMs <= kWatchdogTimeoutMs)) {
+            LOG_WARNING() << (firstRun.hung
+                                  ? "child process hung during startup, restarting in safe mode"
+                                  : "child process failed, restarting in safe mode");
+            Settings.setSafeMode(true);
+            Settings.sync();
+            runChildAndWait("opengl");
         }
     }
-#endif
 
     return result;
 }

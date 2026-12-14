@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013-2023 Meltytech, LLC
+ * Copyright (c) 2013-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -31,6 +31,7 @@ class QmlKeyframesParameter : public QObject
     Q_PROPERTY(QString name MEMBER m_name NOTIFY changed)
     Q_PROPERTY(QString property MEMBER m_property NOTIFY changed)
     Q_PROPERTY(QStringList gangedProperties MEMBER m_gangedProperties NOTIFY changed)
+    Q_PROPERTY(QStringList gangedRectProperties MEMBER m_gangedRectProperties NOTIFY changed)
     Q_PROPERTY(bool isCurve MEMBER m_isCurve NOTIFY changed)
     Q_PROPERTY(double minimum MEMBER m_minimum NOTIFY changed)
     Q_PROPERTY(double maximum MEMBER m_maximum NOTIFY changed)
@@ -49,6 +50,7 @@ public:
     QString name() const { return m_name; }
     QString property() const { return m_property; }
     QStringList gangedProperties() const { return m_gangedProperties; }
+    QStringList gangedRectProperties() const { return m_gangedRectProperties; }
     bool isCurve() const { return m_isCurve; }
     double minimum() const { return m_minimum; }
     double maximum() const { return m_maximum; }
@@ -64,6 +66,7 @@ private:
     QString m_name;
     QString m_property;
     QStringList m_gangedProperties;
+    QStringList m_gangedRectProperties;
     bool m_isCurve;
     double m_minimum;
     double m_maximum;
@@ -125,6 +128,7 @@ class QmlMetadata : public QObject
     Q_PROPERTY(QString name READ name WRITE setName NOTIFY changed)
     Q_PROPERTY(QString mlt_service READ mlt_service WRITE set_mlt_service NOTIFY changed)
     Q_PROPERTY(bool needsGPU READ needsGPU WRITE setNeedsGPU NOTIFY changed)
+    Q_PROPERTY(bool isVulkan READ isVulkan WRITE setIsVulkan NOTIFY changed)
     Q_PROPERTY(QString qml READ qmlFileName WRITE setQmlFileName NOTIFY changed)
     Q_PROPERTY(QString vui READ vuiFileName WRITE setVuiFileName NOTIFY changed)
     Q_PROPERTY(QUrl qmlFilePath READ qmlFilePath NOTIFY changed)
@@ -144,6 +148,7 @@ class QmlMetadata : public QObject
     Q_PROPERTY(QString keywords MEMBER m_keywords NOTIFY changed)
     Q_PROPERTY(QString icon READ iconFilePath WRITE setIconFileName NOTIFY changed)
     Q_PROPERTY(bool seekReverse MEMBER m_seekReverse NOTIFY changed)
+    Q_PROPERTY(QString help MEMBER m_helpText NOTIFY changed)
 
 public:
     enum PluginType {
@@ -168,6 +173,8 @@ public:
     QString uniqueId() const;
     bool needsGPU() const { return m_needsGPU; }
     void setNeedsGPU(bool);
+    bool isVulkan() const { return m_isVulkan; }
+    void setIsVulkan(bool);
     QString qmlFileName() const { return m_qmlFileName; }
     void setQmlFileName(const QString &);
     QString vuiFileName() const { return m_vuiFileName; }
@@ -208,6 +215,7 @@ public:
     bool isMltVersion(const QString &version);
     QString keywords() const { return m_keywords; }
     bool seekReverse() const { return m_seekReverse; }
+    QString helpText() const { return m_helpText; }
 
 signals:
     void changed();
@@ -217,6 +225,7 @@ private:
     QString m_name;
     QString m_mlt_service;
     bool m_needsGPU;
+    bool m_isVulkan;
     QString m_qmlFileName;
     QString m_vuiFileName;
     QDir m_path;
@@ -235,6 +244,7 @@ private:
     QString m_keywords;
     QString m_icon;
     bool m_seekReverse;
+    QString m_helpText;
 };
 
 #endif // QMLMETADATA_H

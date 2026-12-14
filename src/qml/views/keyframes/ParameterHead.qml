@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017-2023 Meltytech, LLC
+ * Copyright (c) 2017-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -29,13 +29,14 @@ Rectangle {
     property bool current: false
     property bool isCurve: false
     property bool zoomHeight: false
+    property bool isLoop: false
     property int delegateIndex: -1
 
     signal clicked
     signal rightClicked
 
     color: selected ? selectedTrackColor : (delegateIndex % 2) ? activePalette.alternateBase : activePalette.base
-    border.color: selected ? 'red' : 'transparent'
+    border.color: selected ? application.playheadColor : 'transparent'
     border.width: selected ? 1 : 0
     clip: true
     state: 'normal'
@@ -148,7 +149,7 @@ Rectangle {
                 }
 
                 Shotcut.HoverTip {
-                    text: (delegateIndex >= 0) ? qsTr('Seek to previous keyframe') : qsTr('Seek backwards')
+                    text: ((delegateIndex >= 0) ? qsTr('Seek to previous keyframe') : qsTr('Seek backwards')) + ' (' + (application.OS === 'macOS' ? '⌥' : 'Alt+') + '[)'
                 }
             }
 
@@ -168,7 +169,7 @@ Rectangle {
                 }
 
                 Shotcut.HoverTip {
-                    text: qsTr('Add a keyframe at play head')
+                    text: qsTr('Add a keyframe at play head') + ' (;)'
                 }
             }
 
@@ -225,7 +226,29 @@ Rectangle {
                 }
 
                 Shotcut.HoverTip {
-                    text: (delegateIndex >= 0) ? qsTr('Seek to next keyframe') : qsTr('Seek forwards')
+                    text: ((delegateIndex >= 0) ? qsTr('Seek to next keyframe') : qsTr('Seek forwards')) + ' (' + (application.OS === 'macOS' ? '⌥' : 'Alt+') + '])'
+                }
+            }
+
+            ToolButton {
+                id: loopButton
+
+                visible: delegateIndex >= 0 && parameters.supportsLoop
+                checkable: true
+                checked: isLoop
+                icon.name: 'media-playback-loop'
+                icon.source: 'qrc:///icons/oxygen/32x32/actions/media-playback-loop.png'
+                icon.width: 16
+                icon.height: 16
+                padding: 1
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    parameters.setLoop(delegateIndex, !isLoop);
+                    checked = Qt.binding(() => isLoop);
+                }
+
+                Shotcut.HoverTip {
+                    text: qsTr('Loop keyframes')
                 }
             }
 

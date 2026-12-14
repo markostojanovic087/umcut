@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Meltytech, LLC
+ * Copyright (c) 2024-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,9 +19,11 @@
 
 #include "Logger.h"
 #include "actions.h"
+#include "dialogs/speechdialog.h"
 #include "dialogs/subtitletrackdialog.h"
 #include "dialogs/transcribeaudiodialog.h"
 #include "jobqueue.h"
+#include "jobs/kokorodokijob.h"
 #include "jobs/meltjob.h"
 #include "jobs/whisperjob.h"
 #include "mainwindow.h"
@@ -37,6 +39,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -64,9 +67,16 @@ static int64_t positionToMs(mlt_position position)
     return 1000 * seconds;
 }
 
-static mlt_position msToPosition(int64_t ms)
+static QModelIndexList selectedRowsOrCurrentItem(QItemSelectionModel *selectionModel)
 {
-    return ms * MLT.profile().frame_rate_num() / MLT.profile().frame_rate_den() / 1000;
+    QModelIndexList rows = selectionModel->selectedRows();
+    if (rows.isEmpty()) {
+        QModelIndex currentIndex = selectionModel->currentIndex();
+        if (currentIndex.isValid() && currentIndex.parent().isValid()) {
+            rows << currentIndex;
+        }
+    }
+    return rows;
 }
 
 static QList<Subtitles::SubtitleItem> readSrtFile(const QString &path,
@@ -81,6 +91,11 @@ static QList<Subtitles::SubtitleItem> readSrtFile(const QString &path,
         return items;
     }
 
+    static const QRegularExpression htmlTagPattern(
+        QStringLiteral("</?[A-Za-z][A-Za-z0-9:-]*(?:\\s+[^<>]*)?/?>"));
+    static const QRegularExpression htmlEntityPattern(
+        QStringLiteral("&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);"));
+
     // Convert the items to the return list
     Subtitles::SubtitleItem item;
     for (int i = 0; i < srtItems.size(); i++) {
@@ -88,13 +103,18 @@ static QList<Subtitles::SubtitleItem> readSrtFile(const QString &path,
         QStringList lines = QString::fromStdString(srtItems[i].text).split('\n');
         QString text;
         for (int i = 0; i < lines.size(); i++) {
+            QString line = lines[i];
             // Remove HTML
-            QString line = QTextDocumentFragment::fromHtml(lines[i]).toPlainText();
+            bool hasHtmlSyntax = Qt::mightBeRichText(line) || htmlTagPattern.match(line).hasMatch()
+                                 || htmlEntityPattern.match(line).hasMatch();
+            if (hasHtmlSyntax) {
+                line = QTextDocumentFragment::fromHtml(line).toPlainText();
+            }
             // Remove unnecessary space
-            line = line.simplified();
+            line = line.trimmed();
             // Remove leading "-"
             if (line.startsWith("-")) {
-                line = line.remove(0, 1).simplified();
+                line = line.remove(0, 1).trimmed();
             }
             // Remove unspoken sounds if requested
             if (!includeNonspoken
@@ -129,10 +149,9 @@ SubtitlesDock::SubtitlesDock(QWidget *parent)
 
     setObjectName("SubtitlesDock");
     QDockWidget::setWindowTitle(tr("Subtitles"));
-    QIcon filterIcon = QIcon::fromTheme("subtitle",
-                                        QIcon(":/icons/oxygen/32x32/actions/subtitle.png"));
-    setWindowIcon(filterIcon);
-    toggleViewAction()->setIcon(windowIcon());
+    QIcon icon = QIcon::fromTheme("subtitle", QIcon(":/icons/oxygen/32x32/actions/subtitle.png"));
+    toggleViewAction()->setIcon(icon);
+    setWhatsThis("https://forum.shotcut.org/t/subtitles-panel/45312/1");
 
     setupActions();
 
@@ -192,6 +211,9 @@ SubtitlesDock::SubtitlesDock(QWidget *parent)
     mainMenu->addAction(Actions["subtitleGenerateTextAction"]);
     mainMenu->addAction(Actions["subtitleSpeechToTextAction"]);
     mainMenu->addAction(Actions["subtitleSplit"]);
+#ifdef EXTERNAL_LAUNCHERS
+    mainMenu->addAction(Actions["subtitleTextToSpeechAction"]);
+#endif
     mainMenu->addAction(Actions["subtitleTrackTimelineAction"]);
     mainMenu->addAction(Actions["subtitleShowPrevNextAction"]);
 
@@ -265,6 +287,22 @@ SubtitlesDock::SubtitlesDock(QWidget *parent)
     button->setDefaultAction(Actions["subtitleSplit"]);
     button->setAutoRaise(true);
     toolbar->addWidget(button);
+#ifdef EXTERNAL_LAUNCHERS
+    button = new QToolButton;
+    button->setDefaultAction(Actions["subtitleTextToSpeechAction"]);
+    button->setAutoRaise(true);
+    toolbar->addWidget(button);
+#endif
+
+    m_searchField = new QLineEdit(this);
+    m_searchField->setPlaceholderText(tr("search"));
+    connect(m_searchField, &QLineEdit::textChanged, this, [&]() {
+        seekToText(m_searchField->text(), 0);
+    });
+    connect(m_searchField, &QLineEdit::returnPressed, this, [&]() {
+        seekToText(m_searchField->text(), 1);
+    });
+    toolbar->addWidget(m_searchField);
 
     vboxLayout->addWidget(toolbar);
 
@@ -279,7 +317,7 @@ SubtitlesDock::SubtitlesDock(QWidget *parent)
     textLayout->addWidget(m_nextLabel, 0, 2);
     m_prev = new QTextEdit(this);
     m_prev->setMaximumHeight(textHeight);
-    m_prev->setReadOnly(true);
+    m_prev->setDisabled(true);
     m_prev->setLineWrapMode(QTextEdit::NoWrap);
     textLayout->addWidget(m_prev, 1, 0);
     m_text = new QTextEdit(this);
@@ -291,7 +329,7 @@ SubtitlesDock::SubtitlesDock(QWidget *parent)
     textLayout->addWidget(m_text, 1, 1);
     m_next = new QTextEdit(this);
     m_next->setMaximumHeight(textHeight);
-    m_next->setReadOnly(true);
+    m_next->setDisabled(true);
     m_next->setLineWrapMode(QTextEdit::NoWrap);
     textLayout->addWidget(m_next, 1, 2);
     vboxLayout->addLayout(textLayout);
@@ -437,6 +475,14 @@ void SubtitlesDock::setupActions()
                                      QIcon(":/icons/oxygen/32x32/actions/um-split.png")));
     connect(action, &QAction::triggered, this, &SubtitlesDock::splitSubtitles);
     Actions.add("subtitleSplit", action, windowTitle());
+#ifdef EXTERNAL_LAUNCHERS
+    action = new QAction(tr("Text to Speech..."), this);
+    action->setToolTip(tr("Convert the current subtitle track to spoken audio."));
+    action->setIcon(
+        QIcon::fromTheme("text-speak", QIcon(":/icons/oxygen/32x32/actions/text-speak.png")));
+    connect(action, &QAction::triggered, this, &SubtitlesDock::textToSpeech);
+    Actions.add("subtitleTextToSpeechAction", action, windowTitle());
+#endif
 
     action = new QAction(tr("Track Timeline Cursor"), this);
     action->setToolTip(tr("Track the timeline cursor"));
@@ -504,7 +550,7 @@ void SubtitlesDock::importSrtFromFile(const QString &srtPath,
 {
     QList<Subtitles::SubtitleItem> items = readSrtFile(srtPath, 0, includeNonspoken);
     if (items.size() == 0) {
-        MAIN.showStatusMessage(QObject::tr("No subtitles found to import"));
+        MAIN.showStatusMessage(tr("No subtitles found to import"));
         return;
     }
 
@@ -514,7 +560,7 @@ void SubtitlesDock::importSrtFromFile(const QString &srtPath,
 
     m_model->importSubtitlesToNewTrack(track, items);
 
-    MAIN.showStatusMessage(QObject::tr("Imported %1 subtitle item(s)", nullptr, items.size()));
+    MAIN.showStatusMessage(tr("Imported %n subtitle item(s)", nullptr, items.size()));
 }
 
 void SubtitlesDock::addSubtitleTrack()
@@ -616,22 +662,34 @@ void SubtitlesDock::importSubtitles()
         return;
     }
 
-    MAIN.showStatusMessage(QObject::tr("Importing subtitles..."));
+    MAIN.showStatusMessage(tr("Importing subtitles..."));
 
-    // Convert the subtitles to SRT using FFMpeg
+    // Convert the subtitles to SRT using FFmpeg
     QString tmpLocation = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/";
     QScopedPointer<QTemporaryFile> tmp(Util::writableTemporaryFile(tmpLocation, "XXXXXX.srt"));
-    tmp->open();
+    if (!tmp->open()) {
+        LOG_ERROR() << "Failed to create temporary file" << tmp->fileName();
+        return;
+    }
     QString tmpFileName = tmp->fileName();
     tmp->close();
     QProcess proc;
-    QFileInfo ffmpegPath(qApp->applicationDirPath(), "ffmpeg");
+#if defined(Q_OS_WIN)
+    QString ffmpegExe = "ffmpeg.exe";
+#else
+    QString ffmpegExe = "ffmpeg";
+#endif
+    QFileInfo ffmpegPath(qApp->applicationDirPath(), ffmpegExe);
+    if (!ffmpegPath.exists()) {
+        MAIN.showStatusMessage(tr("ffmpeg not found. Cannot import subtitles."));
+        return;
+    }
     QStringList args;
     args << "-y"
          << "-hide_banner"
          << "-i" << subtitleFi.absoluteFilePath() << tmpFileName;
     LOG_INFO() << ffmpegPath.absoluteFilePath() << args;
-    MAIN.showStatusMessage(QObject::tr("Importing subtitles..."));
+    MAIN.showStatusMessage(tr("Importing subtitles..."));
     proc.setStandardOutputFile(QProcess::nullDevice());
     proc.setReadChannel(QProcess::StandardError);
     proc.start(ffmpegPath.absoluteFilePath(), args, QIODevice::ReadOnly);
@@ -641,18 +699,21 @@ void SubtitlesDock::importSubtitles()
         QString output = proc.readAll();
         foreach (const QString &line, output.split(QRegularExpression("[\r\n]"), Qt::SkipEmptyParts))
             LOG_INFO() << line;
+    } else {
+        LOG_ERROR() << "converting subtitle file with ffmpeg failed with" << proc.exitCode() << ":"
+                    << proc.readAll();
     }
 
     // Read the subtitles
     int64_t msTime = positionToMs(m_pos);
     QList<Subtitles::SubtitleItem> items = readSrtFile(tmpFileName, msTime, true);
     if (items.size() == 0) {
-        MAIN.showStatusMessage(QObject::tr("No subtitles found to import"));
+        MAIN.showStatusMessage(tr("No subtitles found to import"));
         return;
     }
     ensureTrackExists();
     m_model->importSubtitles(m_trackCombo->currentIndex(), msTime, items);
-    MAIN.showStatusMessage(QObject::tr("Imported %n subtitle item(s)", nullptr, items.size()));
+    MAIN.showStatusMessage(tr("Imported %n subtitle item(s)", nullptr, items.size()));
 }
 
 void SubtitlesDock::exportSubtitles()
@@ -723,22 +784,30 @@ void SubtitlesDock::onCreateOrEditRequested()
 void SubtitlesDock::onAddRequested()
 {
     LOG_DEBUG();
-    ensureTrackExists();
     int64_t msTime = positionToMs(m_pos);
     int trackIndex = m_trackCombo->currentIndex();
-    if (m_model->itemIndexAtTime(trackIndex, msTime) >= 0) {
+    if (trackIndex >= 0 && m_model->itemIndexAtTime(trackIndex, msTime) >= 0) {
         MAIN.showStatusMessage(tr("A subtitle already exists at this time."));
         return;
     }
     int64_t maxTime = m_model->maxTime();
-    int nextIndex = m_model->itemIndexAfterTime(trackIndex, msTime);
-    if (nextIndex > -1) {
-        auto nextItem = m_model->getItem(trackIndex, nextIndex);
-        maxTime = nextItem.start;
+    if (trackIndex >= 0) {
+        int nextIndex = m_model->itemIndexAfterTime(trackIndex, msTime);
+        if (nextIndex > -1) {
+            auto nextItem = m_model->getItem(trackIndex, nextIndex);
+            maxTime = nextItem.start;
+        }
     }
     if ((maxTime - msTime) < 500) {
         MAIN.showStatusMessage(tr("Not enough space to add subtitle."));
         return;
+    }
+    if (trackIndex < 0) {
+        ensureTrackExists();
+        trackIndex = m_trackCombo->currentIndex();
+        if (trackIndex < 0) {
+            return;
+        }
     }
     Subtitles::SubtitleItem item;
     item.start = msTime;
@@ -756,7 +825,7 @@ void SubtitlesDock::onRemoveRequested()
 {
     LOG_DEBUG();
     int trackIndex = m_trackCombo->currentIndex();
-    QModelIndexList selectedRows = m_selectionModel->selectedRows();
+    QModelIndexList selectedRows = selectedRowsOrCurrentItem(m_selectionModel);
     if (selectedRows.size() > 0) {
         int firstItemIndex = selectedRows[0].row();
         int lastItemIndex = selectedRows[selectedRows.size() - 1].row();
@@ -768,7 +837,7 @@ void SubtitlesDock::onSetStartRequested()
 {
     LOG_DEBUG();
     int trackIndex = m_trackCombo->currentIndex();
-    QModelIndexList selectedRows = m_selectionModel->selectedRows();
+    QModelIndexList selectedRows = selectedRowsOrCurrentItem(m_selectionModel);
     if (selectedRows.size() > 0) {
         int itemIndex = selectedRows[0].row();
         int64_t msTime = positionToMs(m_pos);
@@ -792,7 +861,7 @@ void SubtitlesDock::onSetEndRequested()
 {
     LOG_DEBUG();
     int trackIndex = m_trackCombo->currentIndex();
-    QModelIndexList selectedRows = m_selectionModel->selectedRows();
+    QModelIndexList selectedRows = selectedRowsOrCurrentItem(m_selectionModel);
     if (selectedRows.size() > 0) {
         int itemIndex = selectedRows[0].row();
         int64_t msTime = positionToMs(m_pos);
@@ -815,7 +884,7 @@ void SubtitlesDock::onSetEndRequested()
 
 void SubtitlesDock::onMoveRequested()
 {
-    QModelIndexList selectedRows = m_selectionModel->selectedRows();
+    QModelIndexList selectedRows = selectedRowsOrCurrentItem(m_selectionModel);
     if (selectedRows.size() <= 0) {
         return;
     }
@@ -872,7 +941,7 @@ void SubtitlesDock::onItemDoubleClicked(const QModelIndex &index)
 {
     if (index.parent().isValid()) {
         const Subtitles::SubtitleItem item = m_model->getItem(index.parent().row(), index.row());
-        int64_t position = msToPosition(item.start);
+        int64_t position = Util::msToPosition(item.start);
         emit seekRequested((int) position);
     }
 }
@@ -921,15 +990,15 @@ void SubtitlesDock::updateTextWidgets()
             m_text->setReadOnly(false);
             if (itemIndex > 0) {
                 item = m_model->getItem(trackIndex, itemIndex - 1);
-                m_prev->setPlaceholderText(QString::fromStdString(item.text));
+                m_prev->setText(QString::fromStdString(item.text));
             } else {
-                m_prev->setPlaceholderText(QString());
+                m_prev->setText(QString());
             }
             if (itemIndex < (m_model->itemCount(trackIndex) - 1)) {
                 item = m_model->getItem(trackIndex, itemIndex + 1);
-                m_next->setPlaceholderText(QString::fromStdString(item.text));
+                m_next->setText(QString::fromStdString(item.text));
             } else {
-                m_next->setPlaceholderText(QString());
+                m_next->setText(QString());
             }
             return;
         } else {
@@ -948,15 +1017,15 @@ void SubtitlesDock::updateTextWidgets()
             m_text->setReadOnly(false);
             if (itemIndex > 0) {
                 item = m_model->getItem(trackIndex, itemIndex - 1);
-                m_prev->setPlaceholderText(QString::fromStdString(item.text));
+                m_prev->setText(QString::fromStdString(item.text));
             } else {
-                m_prev->setPlaceholderText(QString());
+                m_prev->setText(QString());
             }
             if (itemIndex < (m_model->itemCount(trackIndex) - 1)) {
                 item = m_model->getItem(trackIndex, itemIndex + 1);
-                m_next->setPlaceholderText(QString::fromStdString(item.text));
+                m_next->setText(QString::fromStdString(item.text));
             } else {
-                m_next->setPlaceholderText(QString());
+                m_next->setText(QString());
             }
         } else {
             m_text->clear();
@@ -1003,6 +1072,9 @@ void SubtitlesDock::updateActionAvailablity()
         Actions["subtitleGenerateTextAction"]->setEnabled(false);
         Actions["subtitleSpeechToTextAction"]->setEnabled(false);
         Actions["subtitleSplit"]->setEnabled(false);
+#ifdef EXTERNAL_LAUNCHERS
+        Actions["subtitleTextToSpeechAction"]->setEnabled(false);
+#endif
     } else {
         m_addToTimelineLabel->setVisible(false);
         Actions["subtitleCreateEditItemAction"]->setEnabled(true);
@@ -1012,6 +1084,9 @@ void SubtitlesDock::updateActionAvailablity()
         Actions["subtitleAddItemAction"]->setEnabled(true);
         Actions["subtitleSpeechToTextAction"]->setEnabled(true);
         Actions["subtitleSplit"]->setEnabled(true);
+#ifdef EXTERNAL_LAUNCHERS
+        Actions["subtitleTextToSpeechAction"]->setEnabled(true);
+#endif
         if (m_model->trackCount() == 0) {
             Actions["subtitleRemoveTrackAction"]->setEnabled(false);
             Actions["SubtitleExportAction"]->setEnabled(false);
@@ -1021,20 +1096,24 @@ void SubtitlesDock::updateActionAvailablity()
             Actions["subtitleSetEndAction"]->setEnabled(false);
             Actions["subtitleBurnInAction"]->setEnabled(false);
             Actions["subtitleGenerateTextAction"]->setEnabled(false);
+#ifdef EXTERNAL_LAUNCHERS
+            Actions["subtitleTextToSpeechAction"]->setEnabled(false);
+#endif
         } else {
             Actions["subtitleRemoveTrackAction"]->setEnabled(true);
             Actions["SubtitleExportAction"]->setEnabled(true);
             Actions["subtitleBurnInAction"]->setEnabled(true);
             Actions["subtitleGenerateTextAction"]->setEnabled(true);
 
-            if (m_selectionModel->selectedRows().size() == 1) {
+            QModelIndexList selectedRows = selectedRowsOrCurrentItem(m_selectionModel);
+            if (selectedRows.size() == 1) {
                 Actions["subtitleSetStartAction"]->setEnabled(true);
                 Actions["subtitleSetEndAction"]->setEnabled(true);
             } else {
                 Actions["subtitleSetStartAction"]->setEnabled(false);
                 Actions["subtitleSetEndAction"]->setEnabled(false);
             }
-            if (m_selectionModel->selectedRows().size() > 0) {
+            if (selectedRows.size() > 0) {
                 Actions["subtitleRemoveItemAction"]->setEnabled(true);
                 Actions["subtitleMoveAction"]->setEnabled(true);
             } else {
@@ -1130,6 +1209,14 @@ void SubtitlesDock::burnInOnTimeline()
     filter.set("valign", "bottom");
     filter.set("halign", "center");
     filter.set("feed", track.name.toUtf8().constData());
+    filter.set("typewriter", 0);
+    filter.set("typewriter.step_length", 15);
+    filter.set("typewriter.step_sigma", 2);
+    filter.set("typewriter.random_seed", 0);
+    filter.set("typewriter.macro_type", 2);
+    filter.set("typewriter.cursor", 0);
+    filter.set("typewriter.cursor_blink_rate", 25);
+    filter.set("typewriter.cursor_char", "|");
     emit createOrEditFilterOnOutput(&filter, QStringList() << "feed");
 }
 
@@ -1208,8 +1295,8 @@ void SubtitlesDock::generateTextOnTimeline()
     int lastItemFrameEnd = 0;
     for (int itemIndex = 0; itemIndex < itemCount; itemIndex++) {
         auto item = m_model->getItem(trackIndex, itemIndex);
-        int frameStart = msToPosition(item.start);
-        int frameEnd = msToPosition(item.end);
+        int frameStart = Util::msToPosition(item.start);
+        int frameEnd = Util::msToPosition(item.end);
         // Create a transparent color producer
         Mlt::Producer producer(MLT.profile(), "color:");
         producer.set("resource", "#00000000");
@@ -1313,7 +1400,8 @@ void SubtitlesDock::speechToText()
                                             tmpSrt->fileName(),
                                             dialog.language(),
                                             dialog.translate(),
-                                            dialog.maxLineLength());
+                                            dialog.maxLineLength(),
+                                            dialog.useGpu());
     // Ensure the language code is 3 character (part 2)
     QString langCode = dialog.language();
     QLocale::Language lang = QLocale::codeToLanguage(langCode);
@@ -1333,4 +1421,101 @@ void SubtitlesDock::splitSubtitles()
 {
     int trackIndex = m_trackCombo->currentIndex();
     m_model->splitItems(trackIndex);
+}
+
+void SubtitlesDock::textToSpeech()
+{
+    if (!m_model || m_model->trackCount() == 0 || !KokorodokiJob::checkDockerImage(this)) {
+        return;
+    }
+    int trackIndex = m_trackCombo->currentIndex();
+    if (trackIndex < 0) {
+        return;
+    }
+    if (m_model->itemCount(trackIndex) == 0) {
+        return;
+    }
+
+    m_speechDialog.reset(new SpeechDialog(this));
+    if (m_speechDialog->exec() != QDialog::Accepted)
+        return;
+
+    KokorodokiJob::prepareAndRun(this, [=]() {
+        const auto outFile = m_speechDialog->outputFile();
+        if (outFile.isEmpty())
+            return;
+        QFileInfo outInfo(outFile);
+        auto srtFile = new QTemporaryFile(outInfo.dir().filePath("XXXXXX.srt"));
+        if (!srtFile->open()) {
+            LOG_ERROR() << "Failed to create temp srt file" << srtFile->fileName();
+            srtFile->deleteLater();
+            return;
+        }
+        srtFile->close();
+        m_model->exportSubtitles(srtFile->fileName(), trackIndex);
+
+        // Export current track subtitles to SRT.
+        const auto lang = m_speechDialog->languageCode();
+        const auto voice = m_speechDialog->voiceCode();
+        const auto spd = m_speechDialog->speed();
+        auto job = new KokorodokiJob(srtFile->fileName(), outFile, lang, voice, spd);
+
+        srtFile->setParent(job); // auto-delete with job
+        job->setPostJobAction(new OpenPostJobAction(outFile, outFile, QString()));
+        JOBS.add(job);
+    });
+}
+
+void SubtitlesDock::seekToText(QString searchText, int step)
+{
+    int trackIndex = m_trackCombo->currentIndex();
+    if (trackIndex < 0) {
+        return;
+    }
+    if (!m_model || m_model->trackCount() == 0 || m_model->itemCount(trackIndex) == 0) {
+        return;
+    }
+    searchText = searchText.simplified().toLower();
+    if (searchText.isEmpty()) {
+        return;
+    }
+
+    QModelIndex start = m_treeView->currentIndex();
+    if (!start.isValid()) {
+        // Start from the beginning
+        start = m_model->itemModelIndex(0, trackIndex);
+    }
+    int startItemIndex = start.row();
+    if (startItemIndex < 0) {
+        return;
+    }
+    int itemIndex = startItemIndex;
+
+    while (true) {
+        itemIndex += step;
+        if (itemIndex >= m_model->itemCount(trackIndex)) {
+            // Wrap around forwards
+            itemIndex = 0;
+        }
+        if (itemIndex < 0) {
+            // Wrap around backwards
+            itemIndex = m_model->itemCount(trackIndex);
+        }
+        if (step && itemIndex == startItemIndex) {
+            // We have gone all the way around. Not found;
+            break;
+        }
+        auto item = m_model->getItem(trackIndex, itemIndex);
+        QString text = QString::fromStdString(item.text).simplified().toLower();
+        if (text.contains(searchText)) {
+            QModelIndex matchIndex = m_model->itemModelIndex(trackIndex, itemIndex);
+            m_treeView->setCurrentIndex(matchIndex);
+            m_treeView->scrollTo(matchIndex); // Make sure it's visible
+            break;
+        }
+        if (step == 0) {
+            // Step == 0 is a way to re-search the current item until it doesn't match
+            step = 1;
+        }
+    }
 }

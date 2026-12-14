@@ -4,13 +4,14 @@ import org.shotcut.qml
 Metadata {
     type: Metadata.Filter
     name: qsTr("Contrast")
-    keywords: qsTr('variation value', 'search keywords for the Contrast video filter') + ' contrast #rgba'
+    keywords: qsTr('variation value', 'search keywords for the Contrast video filter') + ' contrast #rgba #color'
     objectName: "contrast"
     mlt_service: "lift_gamma_gain"
     qml: "ui.qml"
     icon: 'icon.webp'
     isFavorite: true
     gpuAlt: "movit.lift_gamma_gain"
+    help: 'https://forum.shotcut.org/t/contrast/12837/1'
 
     keyframes {
         allowAnimateIn: true
